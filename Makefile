@@ -7,11 +7,11 @@ sha256 := 3a1586fb28c0d9b767e561b604092ce73336cd3eedc5df0f29c9db1a63f0f124
 # Both halves must round the floating-point mixer updates the same way.
 common := -std=c++17 -ffp-contract=off -Wall -Wextra -Ibuild
 
-.PHONY: all test
+.PHONY: all test archives
 all: build/calgary
 
 build/calgary: extract.cpp codec.hpp build/files.inc build/corpus.inc
-	$(CXX) $(common) -Os $< -o $@
+	$(CXX) $(common) -Oz -fno-exceptions -fno-rtti -Wl,-x $< -o $@
 
 build/encode: encode.cpp codec.hpp build/files.inc Makefile
 	@mkdir -p build
@@ -33,13 +33,32 @@ build/corpus.inc: $(inputs) build/encode
 	@build/encode < build/corpus.raw > $@.tmp
 	@mv $@.tmp $@
 
-test: build/calgary
-	@wc -c $<
-	@test "$$(wc -c < $<)" -lt 700000 || { echo "Executable must be under 700,000 bytes"; exit 1; }
+# ZPAQ normally appends a new version. Always start with an empty directory.
+build/entry.zpaq: build/calgary
+	@set -e; cd build; dir=$$(mktemp -d package.XXXXXX); \
+	  zpaq a "$$dir/entry.zpaq" calgary -m5 -t1; \
+	  mv "$$dir/entry.zpaq" entry.zpaq; rmdir "$$dir"
+
+build/entry.zip: build/calgary
+	@cd build && zip -9Xq entry.zip calgary
+
+build/entry.7z: build/calgary
+	@cd build && bsdtar --format=7zip --options compression=lzma2 -cf entry.7z calgary
+
+build/entry.bz2: build/calgary
+	@bzip2 -9c $< > $@
+
+archives: build/entry.zpaq build/entry.zip build/entry.7z build/entry.bz2
+	@wc -c build/calgary $^
+
+test: build/entry.zpaq
+	@wc -c build/calgary $<
+	@test "$$(wc -c < $<)" -lt 600000 || { echo "Archive must be under 600,000 bytes"; exit 1; }
 	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
-	  cp $< "$$dir/"; \
+	  zpaq x $< -to "$$dir/" -t1; \
+	  cmp build/calgary "$$dir/calgary"; \
 	  (cd "$$dir" && ./calgary); \
 	  for name in $(names); do cmp "corpus/$$name" "$$dir/$$name"; done; \
 	  cd "$$dir"; \
 	  test "$$(cat $(names) | shasum -a 256)" = "$(sha256)  -"; \
-	  echo "All 14 files match."
+	  echo "All 14 files and the combined SHA-256 match."

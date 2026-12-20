@@ -3,12 +3,6 @@
 
 #include "corpus.inc"
 
-constexpr unsigned int corpus_size() {
-    unsigned int total = 0;
-    for (const File& file : files) total += file.size;
-    return total;
-}
-
 struct Decoder : Interval {
     std::uint32_t code = 0;
     std::size_t pos = 0;
@@ -31,17 +25,11 @@ struct Decoder : Interval {
 };
 
 int main() {
-    static Model model;
     static unsigned char data[corpus_size()];
     Decoder decoder;
     for (int i = 0; i < 4; ++i) decoder.read();
-    unsigned offset = 0;
-    for (const File& file : files) {
-        model.start_file(file.name);
-        for (unsigned i = 0; i < file.size; ++i)
-            data[offset++] = model.process(decoder);
-    }
-    if (decoder.pos != sizeof(compressed) || model.checksum != checksum) {
+    if (!process_corpus<false>(decoder, data) ||
+        decoder.pos != sizeof(compressed) || digest(data) != checksum) {
         std::fprintf(stderr, "Invalid embedded corpus\n");
         return 1;
     }

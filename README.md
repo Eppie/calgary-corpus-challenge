@@ -1,63 +1,76 @@
 # Calgary self-extractor
 
-This C++17 program packs the 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html)
-files into a single executable. The encoder and decoder implement adaptive
-binary arithmetic coding in this repository. Neither uses an external
-compressor or compression library.
+This C++17 program reconstructs the 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html)
+files from a single executable. The project implements its own compression
+model and arithmetic coder. ZPAQ wraps the finished executable to reach
+the current goal of **under 600,000 bytes for the complete archive**.
 
-## Build and check
+## Build and verify
 
-Use a C++17 compiler, Make, and `shasum`. For a fresh clone, download and
-unpack the original dataset once. The ZIP is only the input distribution.
+The tested platform is Apple Silicon macOS with Clang. Use Make, a C++17
+compiler, ZPAQ, and `shasum`. For a fresh clone, fetch the input files once.
 
 ```sh
 curl -fLO https://mattmahoney.net/dc/calgary.zip
 unzip -LL -n calgary.zip -d corpus
+make test
 ```
 
-With `corpus/` present, run `make test`. It builds `build/calgary`, checks
-that the executable is under 700,000 bytes, and runs a copy in an empty
-temporary directory. It compares each file with its original and verifies
-the combined SHA-256 against the published digest.
+- `make` builds `build/calgary` without an external compressor.
+- `make test` creates `build/entry.zpaq`, checks the archive size, extracts
+  it into a temporary directory, compares the executable with the build,
+  and runs it. It compares all 14 files byte for byte and checks the
+  published SHA-256 in alphabetical order.
+- `make archives` also tests packaging with ZIP, 7z via bsdtar, and bzip2.
+  Each archive contains only the executable. The encoder and source stay
+  outside the archive.
+
+The measured ARM64 executable was 611,992 bytes, including 585,462 bytes
+of coded data. Archive sizes include the entire executable.
+
+| Format | Bytes |
+| --- | ---: |
+| ZPAQ, method 5 | 599,020 |
+| 7z, LZMA2 | 599,355 |
+| ZIP, level 9 | 599,594 |
+| bzip2, level 9 | 603,960 |
 
 ## Extract
 
-From the repository root, run the executable in a new directory.
+From the repository root, use a fresh directory.
 
 ```sh
 mkdir output
-(cd output && ../build/calgary)
+(cd output && zpaq x ../build/entry.zpaq && ./calgary)
 ```
 
-Only the executable is needed at runtime. It takes no arguments and stops
-if a destination file already exists. Files written before an error remain
-in place. The macOS build is for local testing. The official challenge
-accepts compiled entries for Linux and Windows.
+The executable takes no arguments. It checks the stream length and an
+FNV-1a checksum before creating files. It stops if a destination exists,
+leaving earlier outputs intact. The macOS build is for local testing.
+The official challenge accepts compiled entries for Linux and Windows.
 
 ## How it works
 
-The encoder groups similar files using `pack_order` in the Makefile. It
-retains the model across boundaries. A full reset for every file grew the
-stream to 639,186 bytes. The published digest still uses alphabetical order.
+The encoder groups books and papers, then other text, programs, binaries
+and the image. The decoder uses the same `pack_order` from the Makefile.
+The model retains its state between files. In the ordering experiment,
+an earlier version produced 620,452 bytes with shared state and 639,186
+bytes with a full reset before each file.
 
-On macOS ARM64 the executable measured 645,624 bytes, including a 620,302-byte
-coded stream. The data shares the Mach-O constant data segment with the file
-table to reduce page padding.
+Up to 56 contexts describe recent bytes, words, character classes, record
+strides and other patterns. A match search predicts repeated strings. A
+byte trie uses prediction by partial matching to estimate a distribution
+over the next byte. Sixteen logistic regressions combine these signals at
+each bit. A second layer blends their predictions, and both layers learn
+from the decoded bit. The model needs no pretrained weights.
 
-For each bit, 24 contexts describe recent bytes, repeated words, character
-classes and other patterns. A separate match search predicts how an earlier
-sequence continues. For `geo`, `obj1` and `obj2`, the model looks at bytes
-spaced two and four positions apart. For `pic`, it uses nearby pixels from
-the current row and three preceding rows, each 216 bytes wide.
+The image model looks at pixels to the left and in the previous three
+216-byte rows. For `geo`, the codec preserves the record headers and uses
+recursive least squares to predict numeric samples on their original
+quantization grid. The encoder checks that the transform is reversible.
 
-Six logistic regressions predict the next bit. A second layer combines
-their scores according to the available history, match length and bit
-position. Both layers learn after each bit. The encoder and decoder use
-the same updates and 32-bit arithmetic coding interval. The Makefile
-disables floating-point contraction so both builds round updates alike.
-
-The main context table uses 128 MiB. The match index, history, model
-weights and output buffer bring the decoder's working storage to about
-154 MiB. Before writing any files, the decoder checks the consumed stream
-length and an FNV-1a checksum. The published SHA-256 is only used by
-`make test`.
+ARM64 builds use NEON fused multiply-add instructions for the mixer.
+Both halves use the same floating-point operations and 32-bit arithmetic
+coding interval. Rebuild both together when changing architectures.
+The main context table uses 1 GiB. An extraction on the development Mac
+took about 37 seconds and used 1.17 GiB of peak resident memory.

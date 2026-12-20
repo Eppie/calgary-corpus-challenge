@@ -21,7 +21,7 @@ struct Encoder : Interval {
 };
 
 int main() {
-    static Model model;
+    static unsigned char data[corpus_size()];
     Encoder encoder;
     // Share the Mach-O constant data segment with the file table. This
     // avoids padding the code and compressed array together to a page.
@@ -29,19 +29,16 @@ int main() {
               "__attribute__((section(\"__DATA_CONST,__const\")))\n"
               "#endif\n"
               "static constexpr unsigned char compressed[] = {");
-    for (const File& file : files) {
-        model.start_file(file.name);
-        for (unsigned i = 0; i < file.size; ++i) {
-            int c = std::getchar();
-            if (c == EOF) return 1;
-            model.process(encoder, c);
-        }
+    if (std::fread(data, 1, sizeof data, stdin) != sizeof data ||
+        std::getchar() != EOF || std::ferror(stdin)) return 1;
+    if (!process_corpus<true>(encoder, data)) {
+        std::fputs("Corpus transform failed to round-trip\n", stderr);
+        return 1;
     }
-    if (std::getchar() != EOF || std::ferror(stdin)) return 1;
 
     // End with a complete code value inside the final interval.
     for (int i = 0; i < 4; ++i) encoder.emit();
     std::printf("\n};\nstatic constexpr unsigned checksum = %uu;\n",
-                unsigned(model.checksum));
+                digest(data));
     return std::fflush(stdout) || std::ferror(stdout);
 }
