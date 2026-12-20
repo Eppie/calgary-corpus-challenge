@@ -1,11 +1,6 @@
 #include <cstdio>
 #include "codec.hpp"
 
-struct File {
-    const char* name;
-    unsigned int size;
-};
-
 #include "corpus.inc"
 
 constexpr unsigned int corpus_size() {
@@ -40,7 +35,12 @@ int main() {
     static unsigned char data[corpus_size()];
     Decoder decoder;
     for (int i = 0; i < 4; ++i) decoder.read();
-    for (auto& byte : data) byte = model.process(decoder);
+    unsigned offset = 0;
+    for (const File& file : files) {
+        model.start_file(file.name);
+        for (unsigned i = 0; i < file.size; ++i)
+            data[offset++] = model.process(decoder);
+    }
     if (decoder.pos != sizeof(compressed) || model.checksum != checksum) {
         std::fprintf(stderr, "Invalid embedded corpus\n");
         return 1;

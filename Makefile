@@ -2,20 +2,22 @@ names := bib book1 book2 geo news obj1 obj2 paper1 paper2 pic progc progl progp 
 inputs := $(addprefix corpus/,$(names))
 sha256 := 3a1586fb28c0d9b767e561b604092ce73336cd3eedc5df0f29c9db1a63f0f124
 
+# Both halves must round the floating-point mixer updates the same way.
+common := -std=c++17 -ffp-contract=off -Wall -Wextra -Ibuild
+
 .PHONY: all test
 all: build/calgary
 
-build/calgary: extract.cpp codec.hpp build/corpus.inc
-	$(CXX) -std=c++17 -Os -Wall -Wextra -Ibuild $< -o $@
+build/calgary: extract.cpp codec.hpp build/files.inc build/corpus.inc
+	$(CXX) $(common) -Os $< -o $@
 
-build/encode: encode.cpp codec.hpp Makefile
+build/encode: encode.cpp codec.hpp build/files.inc Makefile
 	@mkdir -p build
-	$(CXX) -std=c++17 -O3 -Wall -Wextra $< -o $@
+	$(CXX) $(common) -O3 $< -o $@
 
-build/corpus.inc: $(inputs) build/encode Makefile
-	@cat $(inputs) > build/corpus.raw
+build/files.inc: $(inputs) Makefile
+	@mkdir -p build
 	@set -e; { \
-	  build/encode < build/corpus.raw; \
 	  echo 'static constexpr File files[] = {'; \
 	  for name in $(names); do \
 	    echo "{\"$$name\", $$(wc -c < "corpus/$$name")},"; \
@@ -24,9 +26,14 @@ build/corpus.inc: $(inputs) build/encode Makefile
 	} > $@.tmp
 	@mv $@.tmp $@
 
+build/corpus.inc: $(inputs) build/encode
+	@cat $(inputs) > build/corpus.raw
+	@build/encode < build/corpus.raw > $@.tmp
+	@mv $@.tmp $@
+
 test: build/calgary
 	@wc -c $<
-	@test "$$(wc -c < $<)" -lt 1000000 || { echo "Executable must be under 1 MB"; exit 1; }
+	@test "$$(wc -c < $<)" -lt 700000 || { echo "Executable must be under 700,000 bytes"; exit 1; }
 	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	  cp $< "$$dir/"; \
 	  (cd "$$dir" && ./calgary); \

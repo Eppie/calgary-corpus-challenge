@@ -24,9 +24,15 @@ int main() {
     static Model model;
     Encoder encoder;
     std::puts("static constexpr unsigned char compressed[] = {");
-    for (int c; (c = std::getchar()) != EOF; )
-        model.process(encoder, c);
-    if (std::ferror(stdin)) return 1;
+    for (const File& file : files) {
+        model.start_file(file.name);
+        for (unsigned i = 0; i < file.size; ++i) {
+            int c = std::getchar();
+            if (c == EOF) return 1;
+            model.process(encoder, c);
+        }
+    }
+    if (std::getchar() != EOF || std::ferror(stdin)) return 1;
 
     // End with a complete code value inside the final interval.
     for (int i = 0; i < 4; ++i) encoder.emit();
