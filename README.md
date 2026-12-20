@@ -16,7 +16,7 @@ unzip -LL -n calgary.zip -d corpus
 ```
 
 With `corpus/` present, run `make test`. It builds `build/calgary`, checks
-that the executable is under 2,000,000 bytes, and runs a copy in an empty
+that the executable is under 1,000,000 bytes, and runs a copy in an empty
 temporary directory. It compares each file with its original and verifies
 the combined SHA-256 against the published digest.
 
@@ -37,13 +37,20 @@ accepts compiled entries for Linux and Windows.
 ## How it works
 
 The encoder processes the files in alphabetical order as one stream.
-For each bit, the model counts zeros and ones seen after the same partial
-byte, first alone, then with one and two preceding bytes. Each more
-specific estimate starts with two virtual observations from the broader
-estimate. The model halves both counts when either reaches 255.
+For each bit, it predicts the probability of a zero from the bits already
+known in the current byte and up to eight preceding bytes. Predictions
+start with the shortest history. Each longer history combines its own
+counts with the preceding prediction, giving that prediction more weight
+when both bit values have been seen. Each bit retains at least a 1 in 512
+chance to limit the cost of unexpected values.
+
+The model indexes zero- and one-byte histories directly. Longer histories
+share a 64 MiB hash table. Each entry holds the bit counts for one
+four-bit tree, so four consecutive predictions reuse one lookup. A tag
+identifies when a different history has taken over a table slot.
 
 The arithmetic coder narrows a 32-bit interval for each bit and emits
 leading bytes shared by both endpoints. The decoder repeats the same
 integer calculations to recover the bits. It checks the stream length
-and an FNV-1a checksum before creating any files. The model uses about
-32 MiB of memory, plus a 3 MiB output buffer during extraction.
+and an FNV-1a checksum before creating any files. The decoder also
+uses a 3 MiB output buffer during extraction.

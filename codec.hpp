@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 // Inclusive 32-bit arithmetic coding interval. Both sides use exactly the
@@ -27,9 +28,9 @@ struct Interval {
 struct Counts {
     std::uint8_t n[2] = {};
 
-    // The less specific prediction contributes two virtual observations.
-    unsigned predict(unsigned prior) const {
-        return (65536u * n[0] + 2 * prior) / (n[0] + n[1] + 2);
+    unsigned predict(unsigned prior, unsigned weight) const {
+        const unsigned total = n[0] + n[1] + weight;
+        return (65536u * n[0] + weight * prior + total / 2) / total;
     }
 
     void observe(unsigned bit) {
@@ -40,29 +41,69 @@ struct Counts {
     }
 };
 
+// Each bucket stores a complete binary tree for the next four bits.
+// The leading 1 in a path selects the root, followed by the known bits.
+struct Bucket {
+    std::uint16_t tag = 0;
+    Counts tree[15];
+};
+
 struct Model {
-    Counts order0[256], order1[256][256], order2[65536][256];
-    unsigned history = 0;
+    static constexpr unsigned slots = 1u << 21;
+    Counts order0[256], order1[256][256];
+    Bucket table[slots];
+    std::uint64_t history = 0;
     std::uint32_t checksum = 2166136261u;
 
-    // The leading 1 distinguishes prefixes of different lengths. Each
-    // decoded bit becomes part of the context for the next prediction.
+    // Combine the most recent 'order' bytes with the known byte prefix.
+    // Replace colliding histories instead of pooling unrelated counts.
+    Bucket& lookup(unsigned order, unsigned prefix) {
+        auto key = history & (UINT64_MAX >> (64 - 8 * order));
+        key ^= (prefix * 257ULL + order) * 0x85ebca6bULL;
+        key ^= key >> 31;
+        key *= 0x9e3779b97f4a7c15ULL;
+        key ^= key >> 32;
+        Bucket& bucket = table[key & (slots - 1)];
+        const auto tag = static_cast<std::uint16_t>(key >> 48);
+        if (bucket.tag != tag) {
+            bucket = {};
+            bucket.tag = tag;
+        }
+        return bucket;
+    }
+
     template<class Coder>
     unsigned char process(Coder& coder, unsigned input = 0) {
         unsigned prefix = 1;
-        for (int shift = 7; shift >= 0; --shift) {
-            Counts& a = order0[prefix];
-            Counts& b = order1[history & 255][prefix];
-            Counts& c = order2[history][prefix];
-            unsigned p0 = c.predict(b.predict(a.predict(32768)));
-            unsigned bit = coder.bit(p0, (input >> shift) & 1);
-            a.observe(bit);
-            b.observe(bit);
-            c.observe(bit);
-            prefix = 2 * prefix + bit;
+        for (int start : {7, 3}) {
+            // One lookup per order per nibble, shared by all four bits.
+            Bucket* rows[7];
+            for (unsigned order = 2; order <= 8; ++order)
+                rows[order - 2] = &lookup(order, prefix);
+
+            unsigned path = 1;
+            for (int shift = start; shift > start - 4; --shift) {
+                Counts& a = order0[prefix];
+                Counts& b = order1[history & 255][prefix];
+                unsigned p0 = b.predict(a.predict(32768, 2), 2);
+                for (auto* row : rows) {
+                    const auto& c = row->tree[path - 1];
+                    if (!c.n[0] && !c.n[1]) break;
+                    // Trust the shorter history more when both bits occurred.
+                    p0 = c.predict(p0, c.n[0] && c.n[1] ? 32 : 4);
+                }
+                // Limit the cost of a surprise after a very predictable run.
+                p0 = std::clamp(p0, 128u, 65536u - 128u);
+                const unsigned bit = coder.bit(p0, (input >> shift) & 1);
+                a.observe(bit);
+                b.observe(bit);
+                for (auto* row : rows) row->tree[path - 1].observe(bit);
+                path = 2 * path + bit;
+                prefix = 2 * prefix + bit;
+            }
         }
         const unsigned byte = prefix - 256;
-        history = ((history << 8) | byte) & 65535;
+        history = (history << 8) | byte;
         checksum = (checksum ^ byte) * 16777619u;  // FNV-1a
         return byte;
     }

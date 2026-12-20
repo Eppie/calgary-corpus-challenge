@@ -26,7 +26,7 @@ build/corpus.inc: $(inputs) build/encode Makefile
 
 test: build/calgary
 	@wc -c $<
-	@test "$$(wc -c < $<)" -lt 2000000 || { echo "Executable must be under 2 MB"; exit 1; }
+	@test "$$(wc -c < $<)" -lt 1000000 || { echo "Executable must be under 1 MB"; exit 1; }
 	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	  cp $< "$$dir/"; \
 	  (cd "$$dir" && ./calgary); \
