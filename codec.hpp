@@ -225,7 +225,7 @@ struct Geo {
         for (int j = n - 1; j; j--)
             x[j] = x[j - 1];
         x[0] = v;
-        avg += .05 * (std::min(8 * avg, std::abs(error)) - avg);
+        avg += .16 * (std::min(16 * avg, std::abs(error)) - avg);
     }
     template <class Coder> unsigned process(Coder &coder, unsigned raw) {
         double pred = 0;
@@ -239,7 +239,7 @@ struct Geo {
         while (lo < hi) {
             int mid = lo + (hi - lo) / 2;
             double z = .5 * (value(mid) + value(mid + 1)) - pred;
-            double q = .5 + .5 * z / std::sqrt(z * z + 1.6 * avg * avg);
+            double q = .5 + .5 * z / std::sqrt(z * z + 1.7 * avg * avg);
             int p0 = std::clamp(int(65536 * (q - l) / (r - l) + .5), 1, 65535);
             if (coder.bit(p0, v > value(mid))) {
                 lo = mid + 1;
@@ -260,7 +260,7 @@ struct RNN {
     static_assert(sizeof(float) == 4);
     // Hidden width, four gates, backpropagation window and number of
     // input embeddings. Both passes reduce in blocks of eight floats.
-    static constexpr int H = 192, K = 4 * H, T = 32, Q = 8;
+    static constexpr int H = 224, K = 4 * H, T = 24, Q = 8;
     static constexpr U rowCount = (1u << 18) + 256;
     struct Frame {
         U ids[Q];
@@ -285,7 +285,7 @@ struct RNN {
                 float a = std::clamp(g[i], -5.f, 5.f);
                 m[i] += .1f * (a - m[i]);
                 v[i] += .001f * (a * a - v[i]);
-                w[i] += .002f * m[i] / std::sqrt(v[i] + .00001f);
+                w[i] += 0.0016f * m[i] / std::sqrt(v[i] + .00001f);
                 g[i] = 0;
             }
         }
@@ -1069,20 +1069,20 @@ struct Model {
                 float p = squash(sum + (correct + corr));
                 unsigned p0 = std::clamp(int((1 - p) * 65536 + .5f), 1, 65535);
                 unsigned bit = coder.bit(p0, (input >> s) & 1);
-                correct += ((bit - p) - correct * .002f) * .04f;
-                corr += ((bit - p) - corr * .002f) * .04f;
+                correct += ((bit - p) - correct * .002f) * 0.024f;
+                corr += ((bit - p) - corr * .002f) * 0.024f;
                 // Train both layers only after the real bit is known.
                 for (int j = 0; j < M; ++j) {
                     // Combine each expert's own error with the gradient
                     // of the final prediction through its mixing weight.
                     float local = (bit - squash(z[j]));
                     float joint = (bit - p) * (blend[j] + b2[j] + b3[j]);
-                    mixers[id[j]].train(x, (local * (binary   ? .00075f
-                                                     : fields ? .00045f
-                                                              : .00015f) +
-                                            joint * .030f) *
+                    mixers[id[j]].train(x, (local * (binary   ? .000425f
+                                                     : fields ? 0.000255f
+                                                              : .000085f) +
+                                            joint * 0.019f) *
                                                (j < 4 ? 0.65f : 1.1f));
-                    float delta = z[j] * (bit - initial) * .00004f;
+                    float delta = z[j] * (bit - initial) * .00005f;
                     blend[j] += delta;
                     b2[j] += delta;
                     b3[j] += delta;

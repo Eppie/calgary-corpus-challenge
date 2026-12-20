@@ -11,7 +11,7 @@ common := -std=c++17 -ffp-contract=off -Wall -Wextra -Ibuild
 all: build/calgary
 
 build/calgary: extract.cpp codec.hpp build/files.inc build/corpus.inc
-	$(CXX) $(common) -Oz -fno-exceptions -fno-rtti -Wl,-x $< -o $@
+	$(CXX) $(common) -Oz -fno-exceptions -fno-rtti -Wl,-x,-dead_strip,-no_function_starts $< -o $@
 
 build/encode: encode.cpp codec.hpp build/files.inc Makefile
 	@mkdir -p build
@@ -65,7 +65,7 @@ test: build/entry.zpaq
 
 # A second packaging option carries the C++ decoder and a separate stream.
 .PHONY: source test-source
-source: build/source.zip build/source.zpaq
+source: build/source.zip build/source.zpaq build/source.7z
 	@wc -c $^
 
 build/source.zip: source_archive.py extract.cpp codec.hpp build/files.inc build/corpus.inc
@@ -75,13 +75,27 @@ build/source.zip: source_archive.py extract.cpp codec.hpp build/files.inc build/
 build/source.zpaq: build/source.zip
 	@set -e; cd build; dir=$$(mktemp -d source.XXXXXX); \
 	  unzip -q source.zip -d "$$dir"; \
-	  (cd "$$dir" && zpaq a source.zpaq d.cpp d -m5 -t1); \
+	  (cd "$$dir" && zpaq a source.zpaq d.cpp d -m5 -t1 -noattributes); \
 	  mv "$$dir/source.zpaq" source.zpaq; rm "$$dir/d.cpp" "$$dir/d"; rmdir "$$dir"
 
-test-source: build/source.zpaq build/source.zip
+# Write two independent 7z blocks. PPMd models the source well, while the
+# arithmetic-coded stream is smaller when stored without a second model.
+SEVENZIP ?= $(if $(wildcard build/7zz),$(abspath build/7zz),7zz)
+seven_flags := -mtm=off -mta=off -mtc=off -mhc=off
+build/source.7z: build/source.zip
+	@set -e; cd build; dir=$$(mktemp -d source.XXXXXX); \
+	  unzip -q source.zip -d "$$dir"; \
+	  (cd "$$dir" && $(SEVENZIP) a $(seven_flags) -m0=PPMd:o=8:mem=16m source.7z d.cpp && \
+	    $(SEVENZIP) a $(seven_flags) -mx=0 source.7z d); \
+	  mv "$$dir/source.7z" source.7z; rm "$$dir/d.cpp" "$$dir/d"; rmdir "$$dir"
+
+test-source: build/source.zpaq build/source.zip build/source.7z
 	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	  zpaq x $< -to "$$dir/" -t1; \
-	  for name in d.cpp d; do unzip -p build/source.zip "$$name" | cmp - "$$dir/$$name"; done; \
+	  for name in d.cpp d; do \
+	    unzip -p build/source.zip "$$name" | cmp - "$$dir/$$name"; \
+	    bsdtar -xOf build/source.7z "$$name" | cmp - "$$dir/$$name"; \
+	  done; \
 	  (cd "$$dir" && $(CXX) -std=c++17 -ffp-contract=off -O3 d.cpp -o restore && ./restore d); \
 	  for name in $(names); do cmp "corpus/$$name" "$$dir/$$name"; done; \
 	  cd "$$dir"; \

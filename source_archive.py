@@ -2,7 +2,6 @@
 
 import re
 import string
-from collections import Counter
 import sys
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
@@ -24,12 +23,14 @@ def compact(source):
         static_assert const std main stderr EOF UINT32_MAX alignas float32x4_t
     """.split())
     keep.update(re.findall(r'std::(\w+)', source))
-    names = Counter(t for t in tokens.findall(source)
-                    if t[0].isalpha() and t not in keep and not t.endswith('_f32'))
+    names = dict.fromkeys(
+        t for t in tokens.findall(source)
+        if t[0].isalpha() and t not in keep and not t.endswith('_f32')
+    )
     letters = string.ascii_letters
     options = list(letters) + [a + b for a in letters for b in letters]
     available = (t for t in options if t not in keep and t not in names)
-    rename = {name: next(available) for name, _ in names.most_common() if len(name) >= 3}
+    rename = {name: next(available) for name in names if len(name) >= 2}
     out = []
     space = False
     for item in tokens.findall(source):
@@ -50,6 +51,23 @@ def compact(source):
     return ''.join(out).strip() + '\n'
 
 
+def specialize(source):
+    # Eliminate encoder-only blocks before minification. Match only blocks
+    # ending at the same indentation in the shared header.
+    source = re.sub(r'^([ ]*)if constexpr \(encoding\) \{.*?^\1\}(?: else)?',
+                    '', source, flags=re.M | re.S)
+    source = re.sub(r'if constexpr \(encoding\)\s+for \(.*?\)\s+raw = [^;]+;', '', source)
+    source = re.sub(r'encoding \? [^;]*? : 0\)', '0)', source)
+    source = re.sub(r'    static int unpack\(unsigned raw\) \{.*?\n    \}', '', source, flags=re.S)
+    source = source.replace('int v = unpack(raw);', 'int v = 0;')
+    source = source.replace('unsigned process(Coder &coder, unsigned raw)', 'unsigned process(Coder &coder, unsigned)')
+    source = source.replace('bool encoding, class Coder', 'class Coder')
+    source = source.replace('process<encoding>', 'process').replace('process_corpus<false>', 'process_corpus')
+    if 'encoding' in source or 'unpack(' in source:
+        raise ValueError('Update source specialization for the new codec layout')
+    return source
+
+
 def write_entry(path):
     header = Path('codec.hpp').read_text().replace('#pragma once', '')
     header = header.replace('#include "files.inc"', Path('build/files.inc').read_text())
@@ -64,7 +82,7 @@ def write_entry(path):
         if (!in || std::fread(compressed, 1, sizeof compressed, in) != sizeof compressed
             || std::getc(in) != EOF || std::fclose(in)) return 1;
     ''')
-    source = '#pragma clang fp contract(off)\n' + compact(source)
+    source = '#pragma clang fp contract(off)\n' + compact(specialize(source))
     with ZipFile(path, 'w') as archive:
         archive.writestr(ZipInfo('d.cpp'), source, compress_type=ZIP_DEFLATED, compresslevel=9)
         # The arithmetic-coded data is already dense. Store it verbatim.
