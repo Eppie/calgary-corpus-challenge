@@ -36,9 +36,13 @@ accepts compiled entries for Linux and Windows.
 
 ## How it works
 
-The encoder processes the files in alphabetical order as one stream.
-It carries learned counts and weights across file boundaries. The macOS
-ARM64 build measured 662,136 bytes, including a 623,789-byte coded stream.
+The encoder groups similar files using `pack_order` in the Makefile. It
+retains the model across boundaries. A full reset for every file grew the
+stream to 639,186 bytes. The published digest still uses alphabetical order.
+
+On macOS ARM64 the executable measured 645,624 bytes, including a 620,302-byte
+coded stream. The data shares the Mach-O constant data segment with the file
+table to reduce page padding.
 
 For each bit, 24 contexts describe recent bytes, repeated words, character
 classes and other patterns. A separate match search predicts how an earlier

@@ -23,7 +23,12 @@ struct Encoder : Interval {
 int main() {
     static Model model;
     Encoder encoder;
-    std::puts("static constexpr unsigned char compressed[] = {");
+    // Share the Mach-O constant data segment with the file table. This
+    // avoids padding the code and compressed array together to a page.
+    std::puts("#if defined(__APPLE__) && defined(__MACH__)\n"
+              "__attribute__((section(\"__DATA_CONST,__const\")))\n"
+              "#endif\n"
+              "static constexpr unsigned char compressed[] = {");
     for (const File& file : files) {
         model.start_file(file.name);
         for (unsigned i = 0; i < file.size; ++i) {

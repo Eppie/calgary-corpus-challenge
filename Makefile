@@ -1,5 +1,7 @@
-names := bib book1 book2 geo news obj1 obj2 paper1 paper2 pic progc progl progp trans
-inputs := $(addprefix corpus/,$(names))
+# The encoder and decoder share this order. Only the reference digest uses sorted names.
+pack_order := book1 book2 paper1 paper2 news bib trans progc progp progl obj1 obj2 geo pic
+inputs := $(addprefix corpus/,$(pack_order))
+names := $(sort $(pack_order))
 sha256 := 3a1586fb28c0d9b767e561b604092ce73336cd3eedc5df0f29c9db1a63f0f124
 
 # Both halves must round the floating-point mixer updates the same way.
@@ -19,7 +21,7 @@ build/files.inc: $(inputs) Makefile
 	@mkdir -p build
 	@set -e; { \
 	  echo 'static constexpr File files[] = {'; \
-	  for name in $(names); do \
+	  for name in $(pack_order); do \
 	    echo "{\"$$name\", $$(wc -c < "corpus/$$name")},"; \
 	  done; \
 	  echo '};'; \
