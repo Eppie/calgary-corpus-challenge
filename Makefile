@@ -5,19 +5,17 @@ sha256 := 3a1586fb28c0d9b767e561b604092ce73336cd3eedc5df0f29c9db1a63f0f124
 .PHONY: all test
 all: build/calgary
 
-build/calgary: extract.cpp build/corpus.inc
-	$(CXX) -std=c++17 -Os -Wall -Wextra -Ibuild $< -lbz2 -o $@
+build/calgary: extract.cpp codec.hpp build/corpus.inc
+	$(CXX) -std=c++17 -Os -Wall -Wextra -Ibuild $< -o $@
 
-build/corpus.bz2: $(inputs) Makefile
+build/encode: encode.cpp codec.hpp Makefile
 	@mkdir -p build
-	@cat $(inputs) | bzip2 -9c > $@.tmp
-	@mv $@.tmp $@
+	$(CXX) -std=c++17 -O3 -Wall -Wextra $< -o $@
 
-build/corpus.inc: build/corpus.bz2 Makefile
+build/corpus.inc: $(inputs) build/encode Makefile
+	@cat $(inputs) > build/corpus.raw
 	@set -e; { \
-	  echo 'static unsigned char compressed[] = {'; \
-	  xxd -i < $<; \
-	  echo '};'; \
+	  build/encode < build/corpus.raw; \
 	  echo 'static constexpr File files[] = {'; \
 	  for name in $(names); do \
 	    echo "{\"$$name\", $$(wc -c < "corpus/$$name")},"; \
@@ -25,9 +23,6 @@ build/corpus.inc: build/corpus.bz2 Makefile
 	  echo '};'; \
 	} > $@.tmp
 	@mv $@.tmp $@
-
-build/entry.zip: build/calgary
-	@cd build && zip -9Xq entry.zip calgary
 
 test: build/calgary
 	@wc -c $<

@@ -1,5 +1,5 @@
 #include <cstdio>
-#include <bzlib.h>
+#include "codec.hpp"
 
 struct File {
     const char* name;
@@ -14,18 +14,39 @@ constexpr unsigned int corpus_size() {
     return total;
 }
 
+struct Decoder : Interval {
+    std::uint32_t code = 0;
+    std::size_t pos = 0;
+
+    void read() {
+        code = (code << 8) | (pos < sizeof(compressed) ? compressed[pos] : 0);
+        ++pos;
+    }
+
+    unsigned bit(unsigned p0, unsigned) {
+        const auto cut = split(p0);
+        unsigned value = code > cut;
+        narrow(cut, value);
+        while (byte_ready()) {
+            shift();
+            read();
+        }
+        return value;
+    }
+};
+
 int main() {
-    // Verify the complete stream, including its CRC, before creating any files.
-    static char data[corpus_size()];
-    unsigned int size = sizeof(data);
-    const int status = BZ2_bzBuffToBuffDecompress(
-        data, &size, reinterpret_cast<char*>(compressed), sizeof(compressed), 0, 0);
-    if (status != BZ_OK || size != sizeof(data)) {
+    static Model model;
+    static unsigned char data[corpus_size()];
+    Decoder decoder;
+    for (int i = 0; i < 4; ++i) decoder.read();
+    for (auto& byte : data) byte = model.process(decoder);
+    if (decoder.pos != sizeof(compressed) || model.checksum != checksum) {
         std::fprintf(stderr, "Invalid embedded corpus\n");
         return 1;
     }
 
-    const char* next = data;
+    const unsigned char* next = data;
     for (const File& file : files) {
         // Exclusive creation keeps a second run from overwriting existing files.
         std::FILE* out = std::fopen(file.name, "wbx");
