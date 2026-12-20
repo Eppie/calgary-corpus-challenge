@@ -62,3 +62,28 @@ test: build/entry.zpaq
 	  cd "$$dir"; \
 	  test "$$(cat $(names) | shasum -a 256)" = "$(sha256)  -"; \
 	  echo "All 14 files and the combined SHA-256 match."
+
+# A second packaging option carries the C++ decoder and a separate stream.
+.PHONY: source test-source
+source: build/source.zip build/source.zpaq
+	@wc -c $^
+
+build/source.zip: source_archive.py extract.cpp codec.hpp build/files.inc build/corpus.inc
+	python3 source_archive.py $@.tmp
+	@mv $@.tmp $@
+
+build/source.zpaq: build/source.zip
+	@set -e; cd build; dir=$$(mktemp -d source.XXXXXX); \
+	  unzip -q source.zip -d "$$dir"; \
+	  (cd "$$dir" && zpaq a source.zpaq d.cpp d -m5 -t1); \
+	  mv "$$dir/source.zpaq" source.zpaq; rm "$$dir/d.cpp" "$$dir/d"; rmdir "$$dir"
+
+test-source: build/source.zpaq build/source.zip
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	  zpaq x $< -to "$$dir/" -t1; \
+	  for name in d.cpp d; do unzip -p build/source.zip "$$name" | cmp - "$$dir/$$name"; done; \
+	  (cd "$$dir" && $(CXX) -std=c++17 -ffp-contract=off -O3 d.cpp -o restore && ./restore d); \
+	  for name in $(names); do cmp "corpus/$$name" "$$dir/$$name"; done; \
+	  cd "$$dir"; \
+	  test "$$(cat $(names) | shasum -a 256)" = "$(sha256)  -"; \
+	  echo "Source decoder produced all 14 files and the expected SHA-256."

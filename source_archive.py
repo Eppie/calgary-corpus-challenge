@@ -1,0 +1,76 @@
+"""Pack the standalone C++ decoder and its binary input as a second entry."""
+
+import re
+import string
+from collections import Counter
+import sys
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+
+def compact(source):
+    # This tokenizer covers the decoder's C++ subset. Keep strings, preprocessor
+    # directives, and whitespace between identifiers or adjacent operators.
+    tokens = re.compile(
+        r'//[^\n]*|\#[^\n]*|"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|'
+        r'\s+|\w+|.'
+    )
+    # Shorten identifiers consistently throughout this one translation unit.
+    # Reserve C++ syntax, library names and the ARM intrinsics.
+    keep = set("""
+        static constexpr inline unsigned int char short bool void auto if else for
+        template class struct operator do while continue return break nullptr false
+        true sizeof using float double long new delete this public private default
+        static_assert const std main stderr EOF UINT32_MAX alignas float32x4_t
+    """.split())
+    keep.update(re.findall(r'std::(\w+)', source))
+    names = Counter(t for t in tokens.findall(source)
+                    if t[0].isalpha() and t not in keep and not t.endswith('_f32'))
+    letters = string.ascii_letters
+    options = list(letters) + [a + b for a in letters for b in letters]
+    available = (t for t in options if t not in keep and t not in names)
+    rename = {name: next(available) for name, _ in names.most_common() if len(name) >= 3}
+    out = []
+    space = False
+    for item in tokens.findall(source):
+        if item.startswith('//'):
+            continue
+        if item.startswith('#'):
+            out.append('\n' + item + '\n')
+        elif item.isspace():
+            space = True
+            continue
+        else:
+            if space and out and re.fullmatch(
+                r'\w\w|\+\+|--|<<|>>|&&|\|\||/\*|//', out[-1][-1] + item[0]
+            ):
+                out.append(' ')
+            out.append(rename.get(item, item))
+        space = False
+    return ''.join(out).strip() + '\n'
+
+
+def write_entry(path):
+    header = Path('codec.hpp').read_text().replace('#pragma once', '')
+    header = header.replace('#include "files.inc"', Path('build/files.inc').read_text())
+    raw = Path('build/corpus.inc').read_text()
+    payload = bytes.fromhex(''.join(re.findall(r'0x([0-9a-f]{2}),', raw)))
+    external = f'static unsigned char compressed[{len(payload)}];\n'
+    source = Path('extract.cpp').read_text().replace('#include "codec.hpp"', header)
+    source = source.replace('#include "corpus.inc"', external)
+    source = source.replace('int main() {', '''int main(int argc, char** argv) {
+        if (argc != 2) return 1;
+        auto in = std::fopen(argv[1], "rb");
+        if (!in || std::fread(compressed, 1, sizeof compressed, in) != sizeof compressed
+            || std::getc(in) != EOF || std::fclose(in)) return 1;
+    ''')
+    source = '#pragma clang fp contract(off)\n' + compact(source)
+    with ZipFile(path, 'w') as archive:
+        archive.writestr(ZipInfo('d.cpp'), source, compress_type=ZIP_DEFLATED, compresslevel=9)
+        # The arithmetic-coded data is already dense. Store it verbatim.
+        archive.writestr(ZipInfo('d'), payload)
+    print(f'{len(payload):,} coded bytes, {path.stat().st_size:,} bytes in {path}')
+
+
+if __name__ == '__main__':
+    write_entry(Path(sys.argv[1]))

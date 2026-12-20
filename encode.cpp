@@ -38,7 +38,6 @@ int main() {
 
     // End with a complete code value inside the final interval.
     for (int i = 0; i < 4; ++i) encoder.emit();
-    std::printf("\n};\nstatic constexpr unsigned checksum = %uu;\n",
-                digest(data));
+    std::puts("\n};");
     return std::fflush(stdout) || std::ferror(stdout);
 }

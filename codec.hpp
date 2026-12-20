@@ -1,9 +1,7 @@
 #pragma once
 
 #include <algorithm>
-#ifdef __aarch64__
 #include <arm_neon.h>
-#endif
 #include <cstdint>
 #include <cmath>
 #include <cstring>
@@ -37,13 +35,16 @@ using U = std::uint32_t;
 // Small counts record both outcomes. Discount long runs after a surprise
 // so a previously certain context can start predicting the opposite bit.
 struct Counts {
-    std::uint8_t n[2];
+    // The last three bits distinguish runs from alternating outcomes
+    // with the same quantized counts.
+    std::uint8_t n[2], recent;
     void update(unsigned bit) {
         auto &a = n[bit], &b = n[1 - bit];
         if (a < 255)
             ++a;
-        if (b > 4)
-            b = 3 + (b >> 2);
+        recent = (recent * 2 + bit) & 7;
+        if (b > 5)
+            b = 4 + (b >> 2);
     }
 };
 // Each bucket holds all 15 prefixes of a four-bit tree.
@@ -51,7 +52,7 @@ struct Bucket {
     std::uint16_t tag;
     Counts tree[15];
 };
-constexpr int N = 56, D = N * 4 + 16, M = 16;
+constexpr int N = 88, D = N * 4 + 16, M = 32;
 // N bit histories contribute four features each. The last 16 slots
 // include byte predictions, match strength and context metadata.
 // M logistic regressions run per bit. Pad each row for SIMD loads.
@@ -59,7 +60,6 @@ struct Mixer {
     static_assert(D % 16 == 0);
     alignas(16) float w[D];
     float dot(const float *x) {
-#if defined(__aarch64__)
         float32x4_t a = vdupq_n_f32(0), b = a, c = a, d = a;
         for (int i = 0; i < D; i += 16) {
             a = vfmaq_f32(a, vld1q_f32(w + i), vld1q_f32(x + i));
@@ -68,26 +68,10 @@ struct Mixer {
             d = vfmaq_f32(d, vld1q_f32(w + i + 12), vld1q_f32(x + i + 12));
         }
         return vaddvq_f32(vaddq_f32(vaddq_f32(a, b), vaddq_f32(c, d)));
-#else
-        // Fixed summation order for identical encoder and decoder rounding.
-        float a = 0, b = 0, c = 0, d = 0;
-        for (int i = 0; i < D; i += 4) {
-            a += w[i] * x[i];
-            b += w[i + 1] * x[i + 1];
-            c += w[i + 2] * x[i + 2];
-            d += w[i + 3] * x[i + 3];
-        }
-        return (a + b) + (c + d);
-#endif
     }
     void train(const float *x, float err) {
-#if defined(__aarch64__)
         for (int i = 0; i < D; i += 4)
             vst1q_f32(w + i, vfmaq_n_f32(vld1q_f32(w + i), vld1q_f32(x + i), err));
-#else
-        for (int i = 0; i < D; i++)
-            w[i] += x[i] * err;
-#endif
     }
 };
 struct State {
@@ -271,15 +255,174 @@ struct Geo {
     }
 };
 
+// Online byte LSTM with sparse N-gram input weights.
+struct RNN {
+    static_assert(sizeof(float) == 4);
+    // Hidden width, four gates, backpropagation window and number of
+    // input embeddings. Both passes reduce in blocks of eight floats.
+    static constexpr int H = 192, K = 4 * H, T = 32, Q = 8;
+    static constexpr U rowCount = (1u << 18) + 256;
+    struct Frame {
+        U ids[Q];
+        float x[K], h[H], c[H], err[256];
+    } f[T + 1];
+    struct Row {
+        float w[K], v[K];
+        void step(float *e, float rate) {
+            for (int i = 0; i < K; ++i) {
+                v[i] = v[i] * .9999f + e[i] * e[i];
+                w[i] += rate * e[i] / std::sqrt(.00005f + v[i]);
+            }
+        }
+    };
+    Row *rows = nullptr;
+    // Exponentially weighted gradient moments for the recurrent and output
+    // matrices. Embeddings instead update only the rows that were used.
+    struct Mat {
+        float w[H * K], g[H * K], m[H * K], v[H * K];
+        void step(int size) {
+            for (int i = 0; i < size; ++i) {
+                float a = std::clamp(g[i], -5.f, 5.f);
+                m[i] += .1f * (a - m[i]);
+                v[i] += .001f * (a * a - v[i]);
+                w[i] += .002f * m[i] / std::sqrt(v[i] + .00001f);
+                g[i] = 0;
+            }
+        }
+    } r;
+    static constexpr int W = 256;
+    Mat o;
+    int t = 0;
+    U seed = 123;
+    float pred[512];
+    float noise() {
+        seed = seed * 1664525 + 1013904223;
+        return float(seed >> 8) / 16777216.f - .5f;
+    }
+    RNN() { initialize(); }
+    ~RNN() { delete[] rows; }
+    void initialize() {
+        // Discard the language model before the object files.
+        if (rows) {
+            delete[] rows;
+            rows = nullptr;
+            std::memset(f, 0, sizeof f);
+            std::memset(&r, 0, sizeof r);
+            std::memset(&o, 0, sizeof o);
+            seed = 123;
+            t = 0;
+        }
+        rows = new Row[rowCount]();
+        for (int i = 0; i < 256; i++)
+            for (auto &x : rows[i].w)
+                x = noise() * .6f;
+        for (auto &x : r.w)
+            x = noise() * .16f;
+        for (auto &x : o.w)
+            x = noise() * .16f;
+    }
+    // Matrix rows are contiguous. The two passes use the same FP32
+    // reductions regardless of optimization level.
+    template <int S> static void forward_mat(int count, const float *h, const float *w, float *b) {
+        for (int i = 0; i < count; i++)
+            for (int j = 0; j < S; j += 4)
+                vst1q_f32(b + j, vfmaq_n_f32(vld1q_f32(b + j), vld1q_f32(w + i * S + j), h[i]));
+    }
+    template <int S> static float back(float *g, const float *w, float a, const float *e) {
+        float32x4_t p = vdupq_n_f32(0), q = p;
+        for (int j = 0; j < S; j += 8) {
+            auto x = vld1q_f32(e + j), y = vld1q_f32(e + j + 4);
+            p = vfmaq_f32(p, x, vld1q_f32(w + j));
+            q = vfmaq_f32(q, y, vld1q_f32(w + j + 4));
+            vst1q_f32(g + j, vfmaq_n_f32(vld1q_f32(g + j), x, a));
+            vst1q_f32(g + j + 4, vfmaq_n_f32(vld1q_f32(g + j + 4), y, a));
+        }
+        return vaddvq_f32(vaddq_f32(p, q));
+    }
+    static float tanh1(float x) {
+        x = std::clamp(x, -4.f, 4.f);
+        float v = x * x;
+        return std::clamp(x * (945 + v * (105 + v)) / (945 + v * (420 + v * 15)), -.9995f, .9995f);
+    }
+    static float sig(float x) { return .5f + .5f * tanh1(.5f * x); }
+    // Embed the previous bytes and word contexts. Gate order is candidate,
+    // input, forget, output. The softmax tree supplies conditional bit odds.
+    void forward(const U *ctx) {
+        Frame &a = f[t];
+        Frame &b = f[++t];
+        constexpr U order[] = {1, 2, 3, 4, 14, 5, 15, 6};
+        for (int i = 0; i < Q; i++) {
+            U key = ctx[order[i]] + i * 0x9e3779b9u;
+            key = (key ^ (key >> 16)) * 0x7feb352d;
+            b.ids[i] = i == 0 ? ctx[1] : 256 + ((key ^ (key >> 15)) & ((1 << 18) - 1));
+            for (int j = 0; j < K; j++)
+                b.x[j] = (i ? b.x[j] : 0) + rows[b.ids[i]].w[j];
+        }
+        forward_mat<K>(H, a.h, r.w, b.x);
+        for (int j = 0; j < H; j++) {
+            float *g = b.x + j;
+            g[0] = tanh1(g[0]);
+            g[H] = sig(g[H]);
+            g[2 * H] = sig(g[2 * H] + 1.f);
+            g[3 * H] = sig(g[3 * H]);
+            b.c[j] = g[2 * H] * a.c[j] + g[0] * g[H];
+            b.h[j] = tanh1(b.c[j]) * g[3 * H];
+        }
+        for (float &v : b.err)
+            v = 0;
+        forward_mat<W>(H, b.h, o.w, b.err);
+        for (int j = 0; j < 256; j++)
+            pred[256 + j] = std::exp(std::clamp(b.err[j], -30.f, 30.f));
+        for (int j = 255; j >= 1; j--)
+            pred[j] = pred[2 * j] + pred[2 * j + 1];
+        for (int j = 0; j < W; j++)
+            b.err[j] = -pred[256 + j] / pred[1];
+    }
+    // Accumulate gradients backwards through a window only after decoding
+    // its final target. Carry the hidden and cell states to the next window.
+    void update(U target) {
+        f[t].err[target] += 1;
+        if (t < T)
+            return;
+        float dh[H] = {}, dc[H] = {}, d[K];
+        for (int m = T; m >= 1; --m) {
+            auto &a = f[m - 1];
+            auto &b = f[m];
+            for (int j = 0; j < H; ++j)
+                dh[j] += back<W>(o.g + j * W, o.w + j * W, b.h[j], b.err);
+            for (int j = 0; j < H; ++j) {
+                auto *g = b.x + j;
+                float z = tanh1(b.c[j]);
+                dc[j] = std::clamp(dc[j] + dh[j] * g[3 * H] * (1 - z * z), -4.f, 4.f);
+                d[j] = dc[j] * g[H] * (1 - g[0] * g[0]);
+                d[j + H] = dc[j] * g[0] * g[H] * (1 - g[H]);
+                d[j + 2 * H] = dc[j] * a.c[j] * g[2 * H] * (1 - g[2 * H]);
+                d[j + 3 * H] = dh[j] * z * g[3 * H] * (1 - g[3 * H]);
+                dc[j] *= g[2 * H];
+            }
+            for (int j = 0; j < H; ++j)
+                dh[j] = back<K>(r.g + j * K, r.w + j * K, a.h[j], d);
+            for (int i = 0; i < Q; ++i)
+                rows[b.ids[i]].step(d, i == 0 ? .15f : .07f);
+        }
+        r.step(H * K);
+        o.step(H * W);
+        f[0] = f[T];
+        t = 0;
+    }
+};
+
 struct Model {
+    RNN net;
     Ppm ppm;
     static constexpr U slots = 1u << 22;
     static constexpr U mask = slots - 1;
-    Bucket table[1u << 25];
-    Mixer mixers[50100];
+    // Keep the table off the static image on macOS.
+    Bucket *table = new Bucket[1u << 25]();
+    Mixer mixers[146000];
     float mix2[3072][M];
     float mix3[4096][M], mix4[4096][M];
-    State st[N][256];
+    State st[N][2048];
     float logs[256], odds[4097], sigmoid[8193];
     float calibrate[65536][32];
     float adjust[20480][32];
@@ -293,14 +436,20 @@ struct Model {
     unsigned char buffer[slots];
     bool pic = false, binary = false;
 
+    bool fields = false;
+    // All files share the history tables. Only the LSTM starts over
+    // when the corpus switches from text to object code.
     void start_file(const char *name) {
+        if (!std::strcmp(name, "obj1"))
+            net.initialize();
+        fields = (!std::strcmp(name, "news") || !std::strcmp(name, "bib") ||
+                  !std::strcmp(name, "trans") || !std::strncmp(name, "prog", 4));
         pic = std::strcmp(name, "pic") == 0;
         binary = std::strcmp(name, "geo") == 0 || std::strcmp(name, "obj1") == 0 ||
                  std::strcmp(name, "obj2") == 0;
     }
 
-    // Static storage zero-initializes the large model tables. Only the
-    // probability transforms and second layer need nonzero initial values.
+    ~Model() { delete[] table; }
     Model() {
         for (int i = 0; i < 256; ++i)
             logs[i] = std::log(i + .25);
@@ -321,12 +470,26 @@ struct Model {
     }
     Bucket &lookup(U key) {
         U h = hash(key);
-        Bucket &b = table[h & ((1u << 25) - 1)];
-        if (b.tag != (h >> 16)) {
-            b = {};
-            b.tag = h >> 16;
+        // Keep the more frequently used of two adjacent histories.
+        unsigned i = h & ((1u << 25) - 1);
+        unsigned tag = (h >> 16) ^ (h & 31);
+        Bucket *best = table + i;
+        int score = 100000;
+        for (unsigned k = 0; k < 2; ++k) {
+            auto &b = table[i ^ k];
+            if (b.tag == tag)
+                return b;
+            int weight = b.tree[0].n[0] + b.tree[0].n[1];
+            if (weight < score) {
+                score = weight;
+                best = &b;
+            }
+            if (!weight)
+                break;
         }
-        return b;
+        *best = {};
+        best->tag = tag;
+        return *best;
     }
     float squash(float f) { return sigmoid[std::clamp(int(4096.5f + 320 * f), 0, 8192)]; }
     static int quant(int a) { return a < 6 ? a : 4 + (31 - __builtin_clz(a)); }
@@ -367,10 +530,116 @@ struct Model {
         for (U j = 0; j < 12; j++)
             rows[j + 12] = &lookup(v[j] + (j + 801) * 0x9e3779b9u);
 
+        U col = (pos * 8 + 7 - s) % 1728;
+        U u4 = pixels[4] >> s, u5 = pixels[5] >> s;
+        U ctx[16] = {(west & 1) | ((up >> 8 & 1) << 1),
+                     (west & 3) | ((up >> 7 & 7) << 2),
+                     (west & 255) | ((up >> 5 & 127) << 8),
+                     (west & 7) | ((up >> 7 & 7) << 3) | ((up2 >> 7 & 7) << 6) |
+                         ((up3 >> 7 & 7) << 9) | ((u4 >> 7 & 7) << 12),
+                     near ^ ((up2 >> 7 & 7) << 8) ^ ((up3 >> 7 & 7) << 11) ^ ((u4 >> 7 & 7) << 14) ^
+                         ((u5 >> 7 & 7) << 17),
+                     wide ^ ((up2 >> 4 & 511) << 14) ^ ((up3 >> 4 & 511) << 23),
+                     near ^ ((up >> 2 & 4095) << 8) ^ ((up2 >> 2 & 4095) << 20),
+                     col * 256 + near,
+                     (col / 16) * 256 + near,
+                     (west & 15) | ((up >> 8 & 255) << 4) | ((up2 >> 8 & 255) << 12) |
+                         ((up3 >> 8 & 255) << 20),
+                     (west & 15) | ((up >> 1 & 255) << 4) | ((up2 >> 1 & 255) << 12) |
+                         ((up3 >> 1 & 255) << 20),
+                     near * 512 + __builtin_popcount(west & 255) * 32 +
+                         __builtin_popcount((up & 65535) | ((up2 & 65535) << 16)),
+                     (west & 31) | ((up >> 7 & 7) << 5) | ((up2 >> 7 & 7) << 8) |
+                         ((up3 >> 7 & 7) << 11)};
+        U vertical = 0, slant = 0, other = 0;
+        for (U i = 1; i <= 7; i++) {
+            U high = pixels[i] >> s;
+            vertical = (vertical << 3) + (high >> 7 & 7);
+            slant = (slant << 3) + (high >> (7 + i) & 7);
+            other = (other << 3) + (high >> (7 - i) & 7);
+        }
+        ctx[13] = vertical * 16 + (west & 15);
+        ctx[14] = slant * 16 + near;
+        ctx[15] = other * 16 + near;
+        for (int j = 0; j < 16; j++)
+            rows[24 + j] = &lookup(ctx[j] + (j + 901) * 0x9e3779b9u);
         return near;
     }
 
+    U skip = 0, prior = 0, prior2 = 0, prior3 = 0, arg = 0, args = 0, modes = 0, op = 0, op2 = 0,
+      op3 = 0, group = 0;
+    U cursor = 0;
+    U header = 0, first = 0, oldfirst = 0, cols = 0, prevline = 0, cline = 0, mode = 0, pair = 0,
+      stack = 0, number = 0;
+    U tokens = 0, prevword = 0, type = 0, types = 0;
+    U prev2line = 0, last4 = 0, last5 = 0, last6 = 0, spaced = 0, letters = 0, history2 = 0;
+    U after[65536], seen[65536], salient = 0, older = 0;
     void remember(U byte) {
+        if (!line) {
+            oldfirst = first;
+            first = header = byte;
+            mode = 0;
+        } else if (line < 3)
+            first = first * 256 + byte;
+        if (!mode && line < 14) {
+            if (byte == ':' || byte < 33 || byte == '(' || byte == '=')
+                mode = 1;
+            else if (line)
+                header = header * 257 + byte;
+        }
+        if (byte == '(' || byte == '[' || byte == '{')
+            stack = stack * 128 + byte;
+        if (byte == ')' || byte == ']' || byte == '}')
+            stack >>= 7;
+        if (byte == 10) {
+            prev2line = prevline;
+            cols = cols * 256 + line;
+            prevline = pos;
+            cline = 0;
+        }
+        if (byte >= 48 && byte <= 57)
+            number = number * 11 + byte - 47;
+        else
+            number = 0;
+        if (byte > 32)
+            ++cline;
+
+        if (byte == 9 || byte == ',' || byte == ';' || byte == ':')
+            pair = pair * 256 + byte;
+
+        // Track 16-bit instruction patterns and probable operand words.
+        // These are predictor hints only. Every byte is coded losslessly.
+        if (binary && (pos & 1)) {
+            U w = back(1) * 256 + byte;
+            if (w == 0x4e56) {
+                prior = prior2 = prior3 = 0;
+                cursor = 0;
+            }
+            ++cursor;
+            if (skip) {
+                arg = w;
+                args = args * 65536 + w;
+                --skip;
+            } else {
+                if (w == 0x4e56 || w == 0x4eba || w == 0x4ead || w == 0x4efa || w == 0x48e7 ||
+                    w == 0x4cdf || (w & 0xf0ff) == 0x6000 || (w & 0x38) == 0x28 ||
+                    (w & 63) == 0x3a || (w & 63) == 0x3c)
+                    skip = 1;
+                if ((w & 0xc000) == 0 && (w & 0x1c0) == 0x140)
+                    skip = 1;
+                if ((w & 0xc000) == 0 && (w & 63) == 0x3c && (w >> 12) == 2)
+                    skip++;
+                prior3 = prior2;
+                prior2 = prior;
+                prior = w;
+                modes = modes * 64 + (w & 63);
+            }
+            op3 = op2;
+            op2 = op;
+            op = w;
+            group = group * 16 + (w >> 12);
+        }
+
         if (length) {
             ++length;
             ++match;
@@ -378,6 +647,35 @@ struct Model {
         U lower = byte | 32;
         bool alpha = lower >= 'a' && lower <= 'z';
         U normal = alpha ? lower : byte == 10 ? 32 : byte;
+        // The extended histories track vowel classes, preceding words and
+        // recent continuations of the same two-byte sequence.
+        U cat = alpha                      ? ((0x104111u >> (lower - 'a')) & 1 ? 1 : 2)
+                : byte <= 32               ? 3
+                : byte >= 48 && byte <= 57 ? 4
+                                           : 5 + (byte >> 5);
+        type = type * 4 + cat % 4;
+        types = types * 16 + cat;
+        tokens = tokens * 16 + (normal & 15);
+
+        if (normal == 32)
+            spaced = spaced * 256 + back(1);
+        if (alpha)
+            letters = letters * 31 + lower;
+
+        if (!alpha && word) {
+            last6 = last5;
+            last5 = last4;
+            last4 = last3;
+            if (wlen >= 5) {
+                older = salient;
+                salient = word;
+            }
+            prevword = prevword * 256 + (word & 255);
+        }
+        U id = back(1) + 256 * back(2);
+        after[id] = after[id] * 256 + byte;
+        seen[id] = pos;
+        history2 = history2 * 16 + ((byte / 4) & 15);
         if (!alpha && word) {
             if (wlen > 3)
                 oldWord = word;
@@ -489,7 +787,39 @@ struct Model {
                     (wl & 4095) * 256 + a,
                     word * 31 + (wl & 255),
                     line * 65536 + h[2],
-                    stringHash};
+                    stringHash,
+                    word * 727 + last4,
+                    word * 727 + last5,
+                    word * 727 + last6,
+                    word * 311 + salient,
+                    word * 311 + older,
+                    word * 311 + prevword,
+                    (type & 255) * 256 + a,
+                    (type & 65535) * 256 + a,
+                    type,
+                    types,
+                    word * 257 + ((classes >> 4) & 255),
+                    (types & 65535) * 256 + a,
+                    (a * 256 + b) * 256 + d,
+                    (a * 256 + c) * 256 + d,
+                    (a * 256 + b) * 256 + e,
+                    (h[3] * 256) + e,
+                    (a * 256 + d) * 256 + e,
+                    first * 256 + a,
+                    (first * 256 + a) * 256 + b,
+                    first * 257 + word,
+                    line * 256 + back(pos - prevline),
+                    line * 256 + back(prevline - prev2line),
+                    (line / 8) * 256 + a,
+                    word * 257 + ((line / 8) & 15),
+                    tokens,
+                    letters,
+                    spaced,
+                    after[a + 256 * b],
+                    (after[a + 256 * b] & 65535) * 257 + a,
+                    (after[a + 256 * b] & 255) * 65536 + h[2],
+                    (pos - seen[a + 256 * b]) / 16,
+                    history2};
         if (word)
             positions[word & 65535] = pos;
         if (binary) {
@@ -523,9 +853,91 @@ struct Model {
             for (int i = 0; i < 10; i++)
                 ctx[14 + i] = bin[i] + 0xc381ac91;
         }
-        U pixels[4] = {};
+        // The LSTM sees the original contexts. File-specific patterns below
+        // are additional signals for the bit mixers.
+        if (!pic)
+            net.forward(ctx);
+        if (binary) {
+            U q = pos & 1, key = q ? a + 1 : 0;
+
+            U tmp[] = {prior,
+                       prior * 65536 + prior2,
+                       prior * 65536 + prior3,
+                       prior2,
+                       (modes & 4095),
+                       group & 65535,
+                       group & 4095,
+                       (group & 255) * 65536 + op,
+                       op2,
+                       op * 65536 + op3,
+                       op2 * 65536 + op3,
+                       op3,
+                       (op & 255) * 256 + (op2 & 255),
+                       (op >> 8) * 256 + (op2 >> 8),
+                       (op >> 8) * 256 + (op3 >> 8),
+                       (op & 255) * 256 + (op3 & 255),
+                       (op & 0xff00) + (op2 & 255),
+                       (op2 & 0xff00) + (op & 255),
+                       arg,
+                       args,
+                       prior * 65536 + arg,
+                       (op2 & 255) * 65536 + op,
+                       (op2 >> 8) * 65536 + op,
+                       op + (op2 >> 12) * 65536 + (op3 >> 12) * 1048576,
+                       prior * 16 + skip,
+                       skip,
+                       (op2 >> 12) * 16 + (op >> 12),
+                       (op3 >> 12) * 65536 + op,
+                       op & 63,
+                       op >> 12,
+                       op & 0xfff8,
+                       op & 0xf1ff,
+                       q,
+                       prior & 255,
+                       (prior & 63) * 65536 + op,
+                       cursor & 255,
+                       cursor * 65536 + op,
+                       prior * 65536 + op,
+                       (op2 & 63) * 65536 + op,
+                       ((op >> 8) * 256 + (op2 >> 8)) * 256 + (op3 >> 8),
+                       op & 0xff00,
+                       op & 255};
+            for (int i = 0; i < 42; i++)
+                ctx[14 + i] = tmp[i] * 257 + key;
+        }
+        // Structured text features include the header field, first bytes,
+        // delimiter history, bracket nesting, column and recent numbers.
+        U k = header, v = first, col = prevline ? back(pos - prevline) : 0;
+        U tables[24] = {k,
+                        k * 257 + a,
+                        k * 65536 + h[2],
+                        k * 371 + word,
+                        k * 31 + line,
+                        v,
+                        v * 257 + a,
+                        v * 65536 + h[2],
+                        v * 371 + word,
+                        v * 31 + line,
+                        oldfirst * 257 + a,
+                        (cols & 255) * 256 + a,
+                        col * 256 + a,
+                        col * 256 + line,
+                        col * 65536 + h[2],
+                        stack * 256 + a,
+                        stack * 65536 + h[2],
+                        stack * 31 + word,
+                        cline * 256 + a,
+                        number * 256 + a,
+                        (line & 7) * 65536 + h[2],
+                        (pair & 255) * 256 + a,
+                        (punct & 255) * 256 + a,
+                        (col * 256 + line) * 256 + a};
+        if (fields)
+            for (int j = 0; j < 24; ++j)
+                ctx[j + 32] = tables[j];
+        U pixels[8] = {};
         if (pic)
-            for (int i = 1; i <= 3; i++) {
+            for (int i = 1; i <= 7; i++) {
                 U dist = 216 * i;
                 pixels[i] = (back(dist + 1) << 16) | (back(dist) << 8) | back(dist - 1);
             }
@@ -542,8 +954,9 @@ struct Model {
                 float x[D] = {};
                 State *states[N];
                 U order = 0;
-                for (int j = 0; j < (pic ? 24 : N); ++j) {
-                    auto *n = rows[j]->tree[pic && j >= 12 ? 0 : path - 1].n;
+                for (int j = 0; j < (pic ? 40 : N); ++j) {
+                    const auto &history = rows[j]->tree[pic && j >= 12 ? 0 : path - 1];
+                    const auto *n = history.n;
                     int l = n[0], r = n[1];
                     if (!(l | r)) {
                         states[j] = nullptr;
@@ -551,7 +964,7 @@ struct Model {
                     }
                     if (j < 10)
                         order = j;
-                    State &v = st[j][quant(l) * 16 + quant(r)];
+                    State &v = st[j][256 * history.recent + quant(l) * 16 + quant(r)];
                     states[j] = &v;
                     if (!v.age)
                         v.p = (r + .25f) / (l + r + .5f);
@@ -566,6 +979,11 @@ struct Model {
                     x[D - 7] = (rn - .5f) * 4;
                     x[D - 6] = x[D - 8] * (order < 4);
                     x[D - 5] = x[D - 8] * (order >= 4);
+                }
+                if (!pic) {
+                    float rn = net.pred[prefix * 2 + 1] / net.pred[prefix];
+                    x[D - 16] = odds[int(4096 * rn + .5f)] * 2.f;
+                    x[D - 15] = (rn - .5f) * 5;
                 }
                 if (length) {
                     float sign = ((remap(buffer[match & mask]) >> s) & 1) ? 1.f : -1.f;
@@ -598,13 +1016,42 @@ struct Model {
                            34300 + (order * 256 + a),
                            37000 + (recent & 4095),
                            41200 + (wlen & 31) * 8 + s,
-                           41600 + (prefix * 16 + (classes & 15))};
+                           41600 + (prefix * 16 + (classes & 15)),
+                           55000 + (hash(word) & 8191),
+                           64000 + (types & 4095),
+                           69000 + (hash(h[3]) & 8191),
+                           78000 + (pattern & 4095),
+                           83000 + (hash(h[4]) & 8191),
+                           92000 + ((a & 31) * 256 + prefix),
+                           101000 + (clean[3] & 8191),
+                           110000 + ((classes & 15) * 256 + a),
+                           115000 + ((b & 15) * 256 + prefix),
+                           120000 + ((a & 31) * 128 + (b & 15) * 8 + s),
+                           125000 + ((c & 15) * 256 + a),
+                           130000 + ((type & 255) * 8 + s),
+                           133000 + ((wlen & 15) * 256 + prefix),
+                           138000 + ((order * 8 + s) * 32 + (a & 31)),
+                           141000 + ((unsigned(s) * 256) + b),
+                           144000 + (recent & 1023)};
                 if (pic) {
-                    for (int j = 0; j < M; j++)
+                    for (int j = 0; j < 16; j++)
                         id[j] = 46000 + j * 256 +
                                 (j == 0   ? near
                                  : j == 1 ? near & 31
                                           : id[j] & 255);
+                    id[2] = 46700 + (near & 1) * 16 + (near >> 4);
+                    id[3] = 46900 + (near & 7) * 8 + ((near >> 4) & 7);
+                    id[4] = 47000 + (__builtin_popcount(near));
+                    id[5] = 47100 + ((pixels[1] >> (s + 5)) & 127);
+                    id[6] = 47300 + ((near & 1) * 2 + ((near >> 5) & 1));
+                    id[7] = 47600 + ((near & 7) * 16 + ((pixels[2] >> (s + 7)) & 15));
+                }
+                if (binary) {
+                    id[4] = 768 + (op & 4095);
+                    id[11] = 30100 + ((prior * 17 + (pos & 1)) & 4095);
+                    id[13] = 37000 + (group & 4095);
+                    id[14] = 41200 + (pos & 1) * 64 + s * 8 + skip;
+                    id[15] = 41600 + (prefix * 16 + (op >> 12));
                 }
                 float *blend = mix2[order * 64 + m * 8 + s + (binary ? 1024 : pic ? 2048 : 0)];
                 // Add independent corrections for prefix and byte histories.
@@ -630,14 +1077,17 @@ struct Model {
                     // of the final prediction through its mixing weight.
                     float local = (bit - squash(z[j]));
                     float joint = (bit - p) * (blend[j] + b2[j] + b3[j]);
-                    mixers[id[j]].train(x,
-                                        (local + 60.f * joint) * .0003f * (j < 4 ? 0.65f : 1.1f));
-                    float delta = z[j] * (bit - initial) * .00012f;
+                    mixers[id[j]].train(x, (local * (binary   ? .00075f
+                                                     : fields ? .00045f
+                                                              : .00015f) +
+                                            joint * .030f) *
+                                               (j < 4 ? 0.65f : 1.1f));
+                    float delta = z[j] * (bit - initial) * .00004f;
                     blend[j] += delta;
                     b2[j] += delta;
                     b3[j] += delta;
                 }
-                for (int j = 0; j < (pic ? 24 : N); ++j) {
+                for (int j = 0; j < (pic ? 40 : N); ++j) {
                     rows[j]->tree[pic && j >= 12 ? 0 : path - 1].update(bit);
                     if (states[j]) {
                         State &v = *states[j];
@@ -654,6 +1104,8 @@ struct Model {
         U byte = prefix - 256;
         if (!pic)
             ppm.update(byte);
+        if (!pic)
+            net.update(byte);
         byte = remap(byte);
         remember(byte);
         return byte;
@@ -677,18 +1129,178 @@ constexpr unsigned int corpus_size() {
 // Keep the large zero-initialized model in BSS, outside the function template.
 static Model corpus_model;
 
+// The books and papers share a space/newline symbol. Once all normalized
+// text is available, word length and line width help restore each break.
+struct Breaks {
+    unsigned char text[corpus_size() + 4];
+    struct Count {
+        int n[2];
+    };
+    Count counts[1 << 21];
+    float w[192][24];
+    float logs[65536];
+    Breaks() {
+        for (int i = 0; i < 65536; i++)
+            logs[i] = std::log(i + .2f);
+    }
+
+    template <class Coder>
+    bool predict(Coder &coder, U *contexts, unsigned section, unsigned value) {
+        Count *c[24];
+        float x[24];
+        float z = 0;
+        auto row = w[section];
+        for (U i = 0; i < 24; i++) {
+            c[i] = &counts[Model::hash(contexts[i] + i * 1234567u) & ((1 << 21) - 1)];
+            auto &n = c[i]->n;
+            x[i] = logs[n[1]] - logs[n[0]];
+            z += x[i] * (w[0][i] + row[i]);
+        }
+        float p = 1 / (1 + std::exp(-z));
+        int b = coder.bit(std::clamp(int(65536 * (1 - p) + .5), 1, 65535), value);
+        for (int i = 0; i < 24; i++) {
+            auto &n = c[i]->n;
+            if (++n[b] == 65535) {
+                n[0] >>= 1;
+                n[1] >>= 1;
+            }
+            w[0][i] += .0006f * x[i] * (b - p);
+            row[i] += .003f * x[i] * (b - p);
+        }
+        return b;
+    }
+    static bool alpha(U x) { return x >= 'a' && x <= 'z'; }
+    template <bool encoding, class Coder>
+    bool process(Coder &coder, unsigned char *original, U size, U file) {
+        auto *data = text;
+        std::memset(data + size, 0, 4);
+        for (U i = 0; i < size; ++i)
+            data[i] =
+                corpus_model.process(coder, encoding ? (original[i] == 10 ? 32 : original[i]) : 0);
+        U word = 0, end = 0, history = 0, position = 0, spaces = 0, strip = 0;
+        U col = 0, lines = 0, words = 0;
+        for (U i = 0; i < size; i++) {
+            U a = data[i], b = data[i + 1], c = data[i + 2], d = data[i + 3];
+            U f = a * 256 + b, g = f * 256 + c, h = g * 256 + d;
+            if (alpha(a) && i >= end) {
+                word = 0;
+                end = i;
+                while (alpha(data[end]))
+                    word = word * 31 + data[end++];
+
+                words++;
+            }
+            U prev = history & 255, ctx = history & 65535, prev3 = history & 0xffffff;
+            if (a == 32) {
+                U len = 0;
+                while (i + 1 + len < size && data[i + 1 + len] != 32 && len < 80)
+                    len++;
+                U width = col + len + 1;
+                U k[] = {1u << 28,
+                         file,
+                         col,
+                         len,
+                         width,
+                         col * 128 + len,
+                         col * 65536 + ctx,
+                         width * 65536 + ctx,
+                         col * 256 + b,
+                         width * 256 + b,
+                         prev,
+                         ctx,
+                         prev3,
+                         b,
+                         c,
+                         f,
+                         g,
+                         h,
+                         lines & 65535,
+                         word,
+                         position,
+                         spaces,
+                         words,
+                         strip & 65535};
+                for (auto &t : k)
+                    t += 0x719a341;
+                if (predict(coder, k, 128 + file * 16 + std::min(15u, col / 6), original[i] == 10))
+                    data[i] = a = 10;
+            }
+            if constexpr (encoding) {
+                if (a != original[i])
+                    return false;
+            } else
+                original[i] = a;
+            history = history * 256 + a;
+            if (a != 32 && a != 10)
+                strip = strip * 256 + a;
+            if (a == 10) {
+                lines = lines * 256 + col;
+                col = words = 0;
+            } else
+                col++;
+            if (a == 10 || a == 32)
+                spaces++;
+            else
+                spaces = 0;
+            position = (a == '.' || a == '?' || a == '!') ? 0 : position + 1;
+        }
+        return true;
+    }
+};
+
+static Breaks breaks;
+
 // The encoder starts with the source bytes, the decoder with a zeroed buffer.
 // Both follow the same schedule and the encoder checks the inverse transform.
 template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned char *data) {
     Model &model = corpus_model;
     Geo geo;
+
+    U iFile = 0;
     for (const auto &file : files) {
         model.start_file(file.name);
+        if (!std::strncmp(file.name, "book", 4) || !std::strncmp(file.name, "paper", 5)) {
+            if (iFile >= 4)
+                return false;
+            if (!breaks.process<encoding>(coder, data, file.size, iFile++))
+                return false;
+            data += file.size;
+            continue;
+        }
         const bool seismic = std::strcmp(file.name, "geo") == 0;
+        const bool object = std::strcmp(file.name, "obj2") == 0;
         for (unsigned offset = 0; offset < file.size;) {
             unsigned width = 1;
             U result;
-            if (seismic && Geo::sample(offset)) {
+            if (object) {
+                // These ranges are unused by ordinary words in obj2. Pack
+                // two frequent opcode/operand pairs in a single word.
+                if (file.size - offset < 2)
+                    return false;
+                U w = 0;
+                if constexpr (encoding) {
+                    w = data[0] * 256u + data[1];
+                    if (file.size - offset >= 4) {
+                        U v = data[2] * 256u + data[3];
+                        if (w == 0x4ead && (v & 7) == 2 && v < 4096)
+                            w = 0xda00 + (v >> 3);
+                        if (w == 0x3f3c && v < 256)
+                            w = 0xed00 + v;
+                    }
+                }
+                result = model.process(coder, w >> 8) * 256u;
+                result += model.process(coder, w & 255);
+                width = 2;
+                if ((result & 0xfe00) == 0xda00) {
+                    result = 0x4ead0002u + ((result & 511) << 3);
+                    width = 4;
+                } else if ((result & 0xff00) == 0xed00) {
+                    result = 0x3f3c0000u + (result & 255);
+                    width = 4;
+                }
+                if (file.size - offset < width)
+                    return false;
+            } else if (seismic && Geo::sample(offset)) {
                 if (file.size - offset < 4)
                     return false;
                 width = 4;
@@ -714,10 +1326,4 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
         }
     }
     return true;
-}
-inline unsigned digest(const unsigned char *data) {
-    U hash = 2166136261u;
-    for (unsigned i = 0; i < corpus_size(); ++i)
-        hash = (hash ^ data[i]) * 16777619u;
-    return hash;
 }

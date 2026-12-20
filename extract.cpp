@@ -29,7 +29,7 @@ int main() {
     Decoder decoder;
     for (int i = 0; i < 4; ++i) decoder.read();
     if (!process_corpus<false>(decoder, data) ||
-        decoder.pos != sizeof(compressed) || digest(data) != checksum) {
+        decoder.pos != sizeof(compressed)) {
         std::fprintf(stderr, "Invalid embedded corpus\n");
         return 1;
     }
