@@ -5,7 +5,126 @@ A package includes everything needed for extraction on the tested platform,
 including either the executable or the C++ decoder. The target applies to
 the package.
 
-## Scanned page in `pic`
+## Branches, split words and seismic samples
+
+| Complete run | Coded data | PPMd source | Headers | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Scanned page at `b2d6845` | 553,875 | 8,589 | 126 | 562,590 |
+| New `obj2` transform | 551,658 | 9,018 | 126 | 560,802 |
+| Also join split words and mix five seismic predictors | 550,618 | 9,406 | 126 | 560,150 |
+
+The first change saved 1,788 bytes on the complete entry. The other
+two changes together saved 652 more. Their individual tests below
+start from different model states. The two full runs measure how changes
+to earlier files affect the rest of the corpus.
+
+### Recovering instruction operands in `obj2`
+
+These tests trained on `obj1` and then measured `obj2` alone, starting
+each trial with fresh models. The method recognizes big-endian 16-bit
+words from offset 36,000 onward. At that boundary the object code becomes
+regular enough to infer many addresses. The encoder checks its recovered
+values against the original bytes.
+
+The program contains 470 nested or disjoint pairs of branches. The
+forward displacement plus the signed backward displacement is eight
+bytes for the 433 loops starting with 0x6d00 and ten for the 37 loops
+starting with 0x6e00. A stack of opening addresses restores both
+displacements when the closing branch arrives. The deepest loop nests
+seven levels.
+
+| Cumulative transform | Isolated `obj2` | Saved |
+| --- | ---: | ---: |
+| Model at `b2d6845` | 41,473 | 0 |
+| Paired loop markers | 40,470 | 1,003 |
+| Mark jumps past the next unconditional jump | 40,337 | 1,136 |
+| Reuse the previous destination for the same branch opcode | 40,223 | 1,250 |
+| Recognize function exits | 40,109 | 1,364 |
+| Recognize the next 0x526e instruction | 40,061 | 1,412 |
+| Also recognize jumps past a 0x4ead call | 40,057 | 1,416 |
+| Rebuild PC-relative references to strings and numbers | 39,281 | 2,192 |
+
+The last step recovered 641 displacements for 0x487a. The first literal
+follows a return or jump. Later references advance through the pool
+according to the string length plus padding or a ten-byte numeric format.
+The resulting input to the arithmetic coder was 219,620 bytes. All
+246,814 original bytes survived a separate inverse test. Ten attempts to
+recode stack frame accesses added between 123 and 4,183 coded bytes.
+
+In a separate run using earlier files to initialize the model, the
+branch rules alone reduced `obj2` from 41,296 to 39,860 and saved one
+byte on `geo`. The last branch rule saved 24 bytes through `geo` at a
+cost of about ten bytes of source. That difference was just four bytes
+in the isolated test.
+
+### Printed line endings in `book1`
+
+The text has 691 occurrences of a plus sign immediately followed by a
+newline. Removing both characters before prediction lets the model see
+the two parts of each split word together. After restoring ordinary line
+breaks, the decoder reads the position of the next split or zero to stop.
+Two adaptive binary trees distinguish lines with more than 63 characters
+remaining from shorter ones. This method took 182,912 bytes including
+split positions, down 355 from 183,267. Its extra decoder cost about 199
+bytes with a placeholder input length.
+
+Removing page numbers, shortening chapter headings and joining the
+words together brought the trial to 181,943 bytes before restoring
+the markers. The positions cost an estimated 619 bytes. That trial
+would also need code to regenerate the page and chapter sequences.
+
+| Other `book1` trial | Change in bytes |
+| --- | ---: |
+| Embedding rates .22 and .09 | +41 |
+| Embedding rates .25 and .11 | +139 |
+| Embedding rates .17 and .095 | +22 |
+| 128 common words expanded before line recovery | +24 |
+| 128 letter-pair substitutions expanded before line recovery | +1,848 |
+
+The dictionary comparisons include 585 bytes of raw words or 256 bytes
+of pair definitions. Replacing words before normalizing line endings
+cost another 5,280 bytes over the original model even without the
+dictionary. For the rate trials, .17 and .07 were the baseline. The
+.22 and .09 combination improved a single LSTM by 538 bytes but lost
+with the full mixer.
+
+### Seismic predictor mixture
+
+The five recursive least-squares filters look back 3, 8, 24, 28 and
+32 samples. Four use logistic residual distributions. The shortest uses
+a heavier tail. The decoder calculates each filter's probability for
+the recovered grid cell and moves its weight 35% toward the posterior,
+then redistributes 0.8% of the mass uniformly.
+
+| Filters | Sample bytes | Extra compressed source, estimated | Estimated saving |
+| ---: | ---: | ---: | ---: |
+| 1 | 38,048 | 0 | 0 |
+| 2 | 37,706 | 161 | 181 |
+| 3 | 37,529 | 171 | 348 |
+| 4 | 37,464 | 181 | 403 |
+| 5 | 37,410 | 190 | 448 |
+
+These tests exclude record headers and include four termination bytes.
+Each predictor configuration reproduced all 24,350 samples and matched
+each conditional bit probability in both directions. Source estimates
+use a one-byte placeholder. Reversing the sample order added about 189
+bytes of log loss and visiting even samples before odd ones added about
+3,887 in the best single-filter comparison for each order.
+
+### Further trials outside the candidate
+
+Four stacked two-layer LSTMs with 192 units per layer took 1,444
+seconds and saved 149 bytes on `book1`. With 224 units per layer they
+took 1,764 seconds and saved 392. These results include the full mixer
+and line breaks, and exclude the extra decoder code.
+
+In an isolated test on `news`, all 241 article byte counts were
+recoverable from boundaries. Only 27 line counts needed corrections.
+The transformed stream fell from 85,682 to 85,077 bytes. A C++ test
+restored the exact file and added about 236 bytes of compressed source.
+Grouping headers and bodies separately saved only 434 stream bytes.
+
+## Scanned page in `pic` at `b2d6845`
 
 The 513,216 bytes represent a 1,728 × 2,376 monochrome fax. Each row
 has 216 bytes, most significant bit first. The left column contains
@@ -133,42 +252,6 @@ index and replay buffer are fixed-size arrays. Each has room for all
 
 The SHA-256 of the complete archive is
 `5cd968f4f375f4262072e2941536f594f6ff3fa739fe142a17dd90bff7f7754b`.
-
-## Follow-up measurements on `obj2`
-
-These trials are separate from the 562,590-byte archive. I started
-with the two object files alone, resetting the models for each trial.
-The byte counts below exclude the cost of `obj1` and the decoder.
-
-The program contains 470 nested or disjoint pairs of branches. The
-forward displacement plus the signed backward displacement is eight
-bytes for the 433 loops starting with 0x6d00 and ten for the 37 loops
-starting with 0x6e00. A stack recording the locations of opening
-instructions can reconstruct both displacements at the closing branch.
-The greatest observed nesting depth was seven.
-
-| Cumulative transform | Isolated `obj2` | Savings |
-| --- | ---: | ---: |
-| Current object model | 41,473 | 0 |
-| Paired loop markers | 40,470 | 1,003 |
-| Mark jumps past the next unconditional jump | 40,337 | 1,136 |
-| Reuse the previous destination for the same branch opcode | 40,223 | 1,250 |
-| Recognize function exits | 40,109 | 1,364 |
-| Recognize the next 0x526e instruction | 40,061 | 1,412 |
-| Also recognize jumps past a 0x4ead call | 40,057 | 1,416 |
-
-C++ round-trip tests for the last three variants reproduced all
-246,814 bytes of `obj2`. Their transformed inputs also matched the trial
-streams before entropy coding. The last rule saved four data bytes in
-isolation while adding about ten bytes of compressed source.
-
-A second pass used the original file order and cached text network
-predictions through `progl`. It reproduced the original cumulative
-537,800 bytes through `geo`. The final transform reduced `obj2` from
-41,296 to 39,860 bytes and also saved one byte on `geo`. It saved
-24 bytes over the preceding variant through `geo`, enough to cover the
-ten extra bytes of source. A complete package would need a fresh run
-of `pic` after the modified history and a verified extraction.
 
 ## Portable four-network entry at `11480e2`
 

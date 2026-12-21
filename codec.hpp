@@ -202,45 +202,63 @@ struct Geo {
         }
         return rank < 0 ? -(a << shift) : a << shift;
     }
-    static constexpr int n = 14;
-    double p[n][n] = {}, x[n] = {}, w[n] = {}, avg = 2000;
+    struct Filter {
+        int n;
+        double decay, step, scale;
+        bool logistic;
+        double p[32][32] = {}, x[32] = {}, w[32] = {};
+        double avg = 2000, pred = 0, mass = 0, weight = .2;
+        double cdf(double edge) {
+            double z = (edge - pred) / avg;
+            return logistic ? 1 / (1 + std::exp(-z / scale))
+                            : .5 + .5 * z / std::sqrt(z * z + scale);
+        }
+        // Recursive least squares with exponential forgetting. Update the two
+        // triangles together to preserve symmetry over the full sample stream.
+        void update(double error, double v) {
+            double y[32] = {}, den = decay;
+            for (int j = 0; j < n; j++) {
+                for (int k = 0; k < n; k++)
+                    y[j] += p[j][k] * x[k];
+                den += x[j] * y[j];
+            }
+            for (int j = 0; j < n; ++j) {
+                double t = y[j] / den;
+                w[j] += error * t;
+                for (int k = 0; k <= j; k++)
+                    p[k][j] = p[j][k] = (p[j][k] - t * y[k]) / decay;
+            }
+            for (int j = n - 1; j; j--)
+                x[j] = x[j - 1];
+            x[0] = v;
+            avg += step * (std::min(16 * avg, std::abs(error)) - avg);
+        }
+    } filters[5] = {{24, .984, .03, .7, true},
+                    {8, .93, .08, .55, true},
+                    {32, .997, .12, .7, true},
+                    {3, .89, .48, 1.5, false},
+                    {28, .965, .08, .55, true}};
     Geo() {
-        for (int i = 0; i < n; i++)
-            p[i][i] = 1e-3;
-    }
-    // Recursive least squares with exponential forgetting. Update the two
-    // triangles together to preserve symmetry over the full sample stream.
-    void update(double error, double v) {
-        double y[n] = {}, den = .978;
-        for (int j = 0; j < n; j++) {
-            for (int k = 0; k < n; k++)
-                y[j] += p[j][k] * x[k];
-            den += x[j] * y[j];
-        }
-        for (int j = 0; j < n; ++j) {
-            double t = y[j] / den;
-            w[j] += error * t;
-            for (int k = 0; k <= j; k++)
-                p[k][j] = p[j][k] = (p[j][k] - t * y[k]) / .978;
-        }
-        for (int j = n - 1; j; j--)
-            x[j] = x[j - 1];
-        x[0] = v;
-        avg += .16 * (std::min(16 * avg, std::abs(error)) - avg);
+        for (auto &f : filters)
+            for (int i = 0; i < f.n; ++i)
+                f.p[i][i] = 1e-3;
     }
     template <class Coder> unsigned process(Coder &coder, unsigned raw) {
-        double pred = 0;
-        for (int j = 0; j < n; j++)
-            pred += w[j] * x[j];
+        for (auto &f : filters) {
+            f.pred = 0;
+            for (int j = 0; j < f.n; ++j)
+                f.pred += f.w[j] * f.x[j];
+        }
         int v = unpack(raw);
         int lo = -77823, hi = 77823;
         double l = 0, r = 1;
         // Split the ordered grid at the probability mass of the midpoint.
-        // This heavy-tailed residual distribution tolerates abrupt jumps.
+        // The short, heavy-tailed filter keeps probability in the tails.
         while (lo < hi) {
             int mid = lo + (hi - lo) / 2;
-            double z = .5 * (value(mid) + value(mid + 1)) - pred;
-            double q = .5 + .5 * z / std::sqrt(z * z + 1.7 * avg * avg);
+            double q = 0;
+            for (auto &f : filters)
+                q += f.weight * f.cdf(.5 * (value(mid) + value(mid + 1)));
             int p0 = std::clamp(int(65536 * (q - l) / (r - l) + .5), 1, 65535);
             if (coder.bit(p0, v > value(mid))) {
                 lo = mid + 1;
@@ -251,7 +269,17 @@ struct Geo {
             }
         }
         v = value(lo);
-        update(v - pred, v);
+        // Use the probability assigned to the exact grid cell to move
+        // each weight toward its posterior. A small uniform share keeps
+        // all five filters available when the signal changes.
+        double total = 0;
+        for (auto &f : filters) {
+            f.mass = f.cdf(.5 * (v + value(lo + 1))) - f.cdf(.5 * (v + value(lo - 1)));
+            total += f.weight*f.mass;
+            f.update(v - f.pred, v);
+        }
+        for (auto &f : filters)
+            f.weight = .992 * f.weight * (1 + .35 * (f.mass / total - 1)) + .008 / 5;
         return pack(v);
     }
 };
@@ -956,6 +984,9 @@ struct Model {
         if (!pic) {
             // Update with the previous byte, then combine the predictions
             // in a fixed order. The four networks have independent state.
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(4)
+#endif
             for (U k = 0; k < networks; k++) {
                 auto &model = net[k];
                 if (model.t)
@@ -1391,6 +1422,12 @@ static Breaks breaks;
 template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned char *data) {
     Model &model = corpus_model;
     Geo geo;
+    // These markers describe addresses in the original obj2 byte layout.
+    // Resolve them only after the variable-width words are expanded.
+    unsigned char tag[246814] = {};
+    U previous[16] = {};
+    unsigned char *loop[8];
+    U depth = 0;
 
     U iFile = 0;
     for (const auto &file : files) {
@@ -1398,7 +1435,71 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
         if (!std::strncmp(file.name, "book", 4) || !std::strncmp(file.name, "paper", 5)) {
             if (iFile >= 4)
                 return false;
-            if (!breaks.process<encoding>(coder, data, file.size, iFile++))
+            if (!iFile) {
+                // Join words split at a printed line ending. Given the joined
+                // text, a long line is very likely to have a hidden break.
+                constexpr U size = 767389;
+                unsigned char *plain = data;
+                if constexpr (encoding) {
+                    static unsigned char temp[size];
+                    U used = 0;
+                    for (U j = 0; j < file.size; ++j) {
+                        if (j + 1 < file.size && data[j] == '+' && data[j + 1] == 10)
+                            ++j;
+                        else if (used < size)
+                            temp[used++] = data[j];
+                        else
+                            return false;
+                    }
+                    if (used != size)
+                        return false;
+                    plain = temp;
+                }
+                if (!breaks.process<encoding>(coder, plain, size, iFile++))
+                    return false;
+                U freq[128][2] = {}, pos = 0;
+                auto *src = breaks.text;
+                for (U j = 0; j < size;) {
+                    U end = j;
+                    while (end < size && src[end] != 10)
+                        ++end;
+                    U split = 0;
+                    if constexpr (encoding) {
+                        while (pos + split < file.size && data[pos + split] != 10 &&
+                               data[pos + split] != '+')
+                            ++split;
+                        if (pos + split == file.size || data[pos + split] == 10)
+                            split = 0;
+                        if (split >= 64)
+                            return false;
+                    }
+                    U n = 1;
+                    for (int k = 5; k >= 0; --k) {
+                        auto *v = freq[n + 64 * (end - j > 63)];
+                        U bit = coder.bit(65536 * (v[0] + 1) / (v[0] + v[1] + 2), split >> k & 1);
+                        ++v[bit];
+                        n = 2 * n + bit;
+                    }
+                    n -= 64;
+                    U count = n ? n : end - j + 1;
+                    if (j + count > size || pos + count + 2 * (n != 0) > file.size)
+                        return false;
+                    if constexpr (encoding) {
+                        if (std::memcmp(data + pos, src + j, count) || n != split)
+                            return false;
+                    } else {
+                        std::memcpy(data + pos, src + j, count);
+                    }
+                    j += count;
+                    pos += count;
+                    if (n) {
+                        data[pos++] = '+';
+                        data[pos++] = 10;
+                    }
+                }
+                if (pos != file.size)
+                    return false;
+            } else if (!breaks.process<encoding>(coder, data, file.size, iFile++))
                 return false;
             data += file.size;
             continue;
@@ -1414,8 +1515,9 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
             unsigned width = 1;
             U result;
             if (object) {
-                // These ranges are unused by ordinary words in obj2. Pack
-                // two frequent opcode/operand pairs in a single word.
+                // The first 36,000 bytes include non-code data. Starting at
+                // that boundary, recognize paired loops and common branches.
+                // All replacement words are unused in the original file.
                 if (file.size - offset < 2)
                     return false;
                 U w = 0;
@@ -1423,6 +1525,52 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
                     w = data[0] * 256u + data[1];
                     if (file.size - offset >= 4) {
                         U v = data[2] * 256u + data[3];
+                        // A matched closing branch jumps back into the loop.
+                        // The two signed displacements sum to 8 or 10.
+                        if (offset >= 36000 && (w == 0x6d00 || w == 0x6e00) && v >= 6 && !(v & 1) &&
+                            v + 4 <= file.size - offset) {
+                            const unsigned char *q = data + v - 2;
+                            U end = q[0] * 256 + q[1];
+                            if ((end == 0x6400 || end == 0x51cf) && q[4] == 0x2e && q[5] == 0x1f &&
+                                v + q[2] * 256 + q[3] == 65544 + 2 * (w == 0x6e00))
+                                ++w;
+                        }
+                        if (depth && data == loop[depth - 1] + loop[depth - 1][2] * 256 +
+                                                 loop[depth - 1][3] - 2)
+                            w = w == 0x6400 ? 0x6405 : 0x5101;
+                        if (offset >= 36000 &&
+                            (w == 0x6000 || w == 0x6600 || w == 0x6700 || w == 0x6f00)) {
+                            // Choose a tag only when the first matching instruction
+                            // gives the exact destination. Tag 3 reuses the previous
+                            // destination for this branch condition.
+                            U e = offset + 2 + v - (v > 32767 ? 65536 : 0), code = 0,
+                              a = w >> 8 & 15;
+                            if (!(v & 1)) {
+                                if (e > offset + 4 && e <= file.size - 2) {
+                                    for (U r : {1, 5, 11, 9}) {
+                                        if (r == 1 && w == 0x6000)
+                                            continue;
+                                        for (U j = offset + 4; j <= e; j += 2) {
+                                            U q = data[j - offset] * 256u + data[j - offset + 1];
+                                            if (r == 1    ? q == 0x6000
+                                                : r == 5  ? q == 0x4cdf || q == 0x4e5e
+                                                : r == 11 ? q == 0x526e
+                                                          : q == 0x4ead) {
+                                                if (j + 4 * (r == 1 || r == 9) == e)
+                                                    code = r;
+                                                break;
+                                            }
+                                        }
+                                        if (code)
+                                            break;
+                                    }
+                                }
+                                if (previous[a] == e && w != 0x6f00 && code != 1)
+                                    code = 3;
+                            }
+                            previous[a] = e;
+                            w += code;
+                        }
                         if (w == 0x4ead && (v & 7) == 2 && v < 4096)
                             w = 0xda00 + (v >> 3);
                         if (w == 0x3f3c && v < 256)
@@ -1438,6 +1586,44 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
                 } else if ((result & 0xff00) == 0xed00) {
                     result = 0x3f3c0000u + (result & 255);
                     width = 4;
+                }
+                if (result == 0x6d01 || result == 0x6e01) {
+                    if (depth == 8)
+                        return false;
+                    loop[depth++] = data;
+                    result = (result - 1) * 65536;
+                    if constexpr (encoding) {
+                        result += data[2] * 256 + data[3];
+                    }
+                    width = 4;
+                }
+                if (result == 0x5101 || result == 0x6405) {
+                    if (!depth)
+                        return false;
+                    unsigned char *p = loop[--depth];
+                    U d = data - p + 2;
+                    if constexpr (encoding) {
+                        if (d != p[2] * 256u + p[3])
+                            return false;
+                    } else {
+                        p[2] = d >> 8;
+                        p[3] = d;
+                    }
+                    result = (result == 0x5101 ? 0x51cf0000u : 0x64000000u) +
+                             ((8 + 2 * (p[0] == 0x6e) - d) & 65535);
+                    width = 4;
+                }
+                U a = result >> 8, b = result & 255;
+                bool literal = offset >= 36000 && result == 0x487a;
+                if (literal || ((a == 0x60 || a == 0x66 || a == 0x67 || a == 0x6f) &&
+                                ((b == 1 && a != 0x60) || (b == 3 && a != 0x6f) || b == 5 ||
+                                 b == 11 || b == 9))) {
+                    tag[offset] = literal ? 13 : b;
+                    result = literal ? result << 16 : a << 24;
+                    width = 4;
+                    if constexpr (encoding) {
+                        result += data[2] * 256u + data[3];
+                    }
                 }
                 if (file.size - offset < width)
                     return false;
@@ -1467,6 +1653,53 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
         }
         if (image)
             data += file.size - 216;
+        if (object) {
+            if (depth)
+                return false;
+            unsigned char *p = data - file.size;
+            U literalEnd = 0;
+            std::memset(previous, 0, sizeof previous);
+            for (U i = 36000; i + 3 < file.size; i += 2) {
+                U a = p[i] & 15, b = tag[i];
+                if (b) {
+                    U j = previous[a];
+                    // PC-relative literal loads advance through a data pool
+                    // after RTS or JMP. The strings have a one-byte length
+                    // and even padding. Floating-point literals use ten bytes.
+                    if (b == 13 && literalEnd > i)
+                        j = literalEnd;
+                    else if (b != 3) {
+                        for (j = i + 4; j + 1 < file.size; j += 2) {
+                            U q = p[j] * 256u + p[j + 1];
+                            if (b == 1    ? q == 0x6000
+                                : b == 5  ? q == 0x4cdf || q == 0x4e5e
+                                : b == 11 ? q == 0x526e
+                                : b == 9  ? q == 0x4ead
+                                          : q == 0x4e75 || q == 0x4ed0)
+                                break;
+                        }
+                        if (j + 1 >= file.size)
+                            return false;
+                        j += b == 13 ? 2 : 4 * (b == 1 || b == 9);
+                    }
+                    if (b == 13) {
+                        if (j >= file.size)
+                            return false;
+                        literalEnd = j + ((p[j] == 63 || p[j] == 64) ? 10 : (p[j] + 2) & ~1u);
+                    }
+                    U d = (j - i - 2) & 65535;
+                    if constexpr (encoding) {
+                        if (d != p[i + 2] * 256u + p[i + 3])
+                            return false;
+                    } else {
+                        p[i + 2] = d >> 8;
+                        p[i + 3] = d;
+                    }
+                }
+                if (p[i] >> 4 == 6 && !p[i + 1])
+                    previous[a] = i + 2 + p[i + 2] * 256 + p[i + 3];
+            }
+        }
     }
     return true;
 }

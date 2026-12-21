@@ -56,6 +56,8 @@ def compact(source):
 
 
 def specialize(source):
+    # The archive decoder runs the four networks in a fixed serial loop.
+    source = source.replace('#ifdef _OPENMP\n#pragma omp parallel for num_threads(4)\n#endif\n', '')
     # Eliminate encoder-only blocks before minification. Match only blocks
     # ending at the same indentation in the shared header.
     source = re.sub(r'^([ ]*)if constexpr \(encoding\) \{.*?^\1\}(?: else)?',

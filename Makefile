@@ -21,7 +21,7 @@ build/calgary: extract.cpp codec.hpp build/files.inc build/corpus.inc Makefile
 
 build/encode: encode.cpp codec.hpp build/files.inc Makefile
 	@mkdir -p build
-	$(CXX) $(common) -O3 $< -o $@
+	$(CXX) $(common) -O3 $(ENCODE_FLAGS) $< -o $@
 
 build/files.inc: $(inputs) Makefile
 	@mkdir -p build

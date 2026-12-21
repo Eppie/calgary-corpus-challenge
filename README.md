@@ -1,8 +1,8 @@
 # Calgary self-extractor
 
-The complete `build/source.7z` entry is **562,590 bytes**, down 1,963
-bytes from `11480e2`. The next goal, under 550,000 bytes, requires
-another 12,591 bytes of savings.
+The complete `build/source.7z` candidate is **560,150 bytes**, down
+2,440 bytes from `b2d6845`. Reaching strictly below 550,000 bytes
+requires another 10,151 bytes of savings.
 
 The archive contains `d.cpp`, a C++17 decoder, and `d`, its only input.
 Together they reconstruct the 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html)
@@ -30,14 +30,12 @@ one thread, checks the input length and creates output files exclusively.
 
 The [challenge rules](https://mattmahoney.net/dc/calgary.html) allow a
 C++ program with a single input file. They specify six hours on a Core
-i7 M620 with 4 GB of memory. Compared with the 567,847-byte
-result reported on December 20, 2026, this package is 5,257 bytes smaller.
+i7 M620 with 4 GB of memory. The 560,150-byte archive is 7,697 bytes smaller than the
+567,847-byte entry listed on December 19, 2026.
 
-The x86-64 Linux decoder ran in **25 minutes 58 seconds** and used
-**2,934,280,192 bytes** of peak resident memory. The test used GCC 11.4
-on Ubuntu under WSL2 on a Ryzen 9 7950X. The process
-ran with a 3,500 MiB virtual memory limit and a six-hour timeout.
-Runtime on the judge's Core i7 M620 remains unmeasured.
+Full Linux extraction checks for this candidate are pending. The
+previous 562,590-byte version passed them. Runtime on the judge's
+Core i7 M620 remains unmeasured.
 
 The four LSTMs use about 943 MB for their sparse embeddings and
 optimizer state. The history table takes 1,611 MB. The main allocations,
@@ -48,17 +46,15 @@ including both of those tables, total about 3.0 GB. See
 
 | Contents | Format | Bytes |
 | --- | --- | ---: |
-| Decoder source and coded input | 7z, PPMd and store | 562,590 |
-| Decoder source and coded input | ZPAQ, method 5 | 563,611 |
-| Decoder source and coded input | ZIP | 563,745 |
-| macOS self-extractor | 7z, LZMA2 | 580,328 |
-| macOS self-extractor | ZPAQ, method 5 | 580,396 |
-| macOS self-extractor | ZIP, level 9 | 584,267 |
-| macOS self-extractor | bzip2, level 9 | 593,157 |
-| macOS self-extractor | Unwrapped | 612,296 |
+| Decoder source and coded input | 7z, PPMd and store | 560,150 |
+| Decoder source and coded input | ZIP | 561,404 |
+| Linux x86-64 self-extractor | 7z, level 9 | 577,967 |
+| Linux x86-64 self-extractor | Unwrapped | 612,568 |
 
-These sizes use Apple Clang 17.0.0 and 7-Zip 26.06. Compiler
-versions and packaging metadata can change the measured sizes.
+The 7z entry contains 550,618 bytes of coded data, 9,406 bytes of
+compressed C++ and 126 bytes of headers. Its SHA-256 is
+`9ad987ec0c4fd4eee46deb88766c05cf3586339183164beedcaf95d78aa75a62`.
+The builds used GCC 11.4 and p7zip 16.02 on x86-64 Linux.
 
 ## Build and verify
 
@@ -94,9 +90,19 @@ make test-linux
 
 All three extraction tests compare each file byte for byte with the
 original and check the published SHA-256 of the files concatenated in
-alphabetical order. On an Apple M4 Max a full encode took 1,307 seconds.
-The native and source tests ran concurrently in 1,297 seconds.
-The maximum resident set size was about 2.94 GB per process.
+alphabetical order.
+
+For faster encoding on Linux with GCC, use the following command on a
+fresh build. Make does not track changes to compiler flags.
+
+```sh
+make CXX=g++ ENCODE_FLAGS="-march=native -fopenmp" SEVENZIP=7z check-size
+```
+
+The encoder trains the four independent LSTMs in parallel and combines
+their predictions in a fixed order. This build took 1,254 seconds on
+a Ryzen 9 7950X under WSL2 with other trials running. The source
+decoder in the archive stays single-threaded.
 
 ## Model
 
@@ -134,15 +140,18 @@ coding interval.
 - The books and papers share a symbol for spaces and newlines. After
   decoding the normalized text, a separate model recovers the breaks
   from column position, upcoming word length and nearby characters. For
-  `book1` it also estimates how much space each letter takes on the line.
+  `book1` it estimates how much space each letter takes on the line.
+  A separate model restores 691 plus signs and their following newlines
+  after the language model has read the joined text.
 - News, bibliography and program files use header, number, delimiter
   and bracket contexts.
 - Object files use 16-bit instruction and operand histories. Two common
-  opcode/operand pairs in `obj2` fit in unused word ranges. The encoder
-  checks the inverse substitution against the input.
-- The `geo` predictor uses recursive least squares and a heavy-tailed
-  residual distribution over the original sample grid. Record headers
-  go through the byte models.
+  opcode/operand pairs in `obj2` fit in unused word ranges. After the
+  first 36,000 bytes, the decoder can also restore paired loop offsets,
+  common branch targets and references to strings and numeric constants.
+- Five recursive least-squares predictors estimate the next `geo`
+  sample. The decoder adjusts their weights using the probability each
+  assigned to the recovered value. Headers go through the byte models.
 - The `pic` model visits the 216-byte fax rows from bottom to top. It
   keeps separate histories on either side of the gutter at pixel 820.
   Six strip widths capture up to twelve preceding rows. A second
