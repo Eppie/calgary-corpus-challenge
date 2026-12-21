@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 
 // Inclusive 32-bit arithmetic coding interval. Both sides use exactly the
 // same rounding. The split always leaves at least one value for each bit.
@@ -750,8 +751,9 @@ struct Model {
             pair = pair * 256 + byte;
 
         // Track 16-bit instruction patterns and probable operand words.
-        // These are predictor hints only. Every byte is coded losslessly.
-        if (binary && (pos & 1)) {
+        // The news transform removed 3,281 bytes. Add one to the position
+        // only in binary contexts to restore the old phase modulo 2 and 4.
+        if (binary && ((pos + 1) & 1)) {
             U w = back(1) * 256 + byte;
             if (w == 0x4e56) {
                 prior = prior2 = prior3 = 0;
@@ -967,7 +969,7 @@ struct Model {
         if (binary) {
             // Supply stride contexts to the LSTMs before the mixer
             // replaces slots 14..55 with instruction features.
-            U phase = pos & 3;
+            U phase = (pos + 1) & 3;
             U bin[] = {d,           back(8), d * 256 + back(8), d * 256 + a,
                        b * 256 + d, phase,   phase * 256 + a,   phase * 256 + d};
             U other[] = {back(8) * 256 + a,        back(16),         back(6),
@@ -995,7 +997,7 @@ struct Model {
             }
         }
         if (binary) {
-            U q = pos & 1, key = q ? a + 1 : 0;
+            U q = (pos + 1) & 1, key = q ? a + 1 : 0;
 
             U tmp[] = {prior,
                        prior * 65536 + prior2,
@@ -1186,9 +1188,9 @@ struct Model {
                 }
                 if (binary) {
                     id[4] = 768 + (op & 4095);
-                    id[11] = 30100 + ((prior * 17 + (pos & 1)) & 4095);
+                    id[11] = 30100 + ((prior * 17 + ((pos + 1) & 1)) & 4095);
                     id[13] = 37000 + (group & 4095);
-                    id[14] = 41200 + (pos & 1) * 64 + s * 8 + skip;
+                    id[14] = 41200 + ((pos + 1) & 1) * 64 + s * 8 + skip;
                     id[15] = 41600 + (prefix * 16 + (op >> 12));
                 }
                 float *blend = mix2[order * 64 + m * 8 + s + (binary ? 1024 : pic ? 2048 : 0)];
@@ -1501,6 +1503,95 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
                     return false;
             } else if (!breaks.process<encoding>(coder, data, file.size, iFile++))
                 return false;
+            data += file.size;
+            continue;
+        }
+        if (!std::strcmp(file.name, "news")) {
+            // Replace each rnews byte count with an article boundary. The
+            // Lines field only needs the error in the actual body line count.
+            constexpr U size = 373828;
+            auto *s = breaks.text;
+            if constexpr (encoding) {
+                U pos = 0;
+                for (U off = 0; off < file.size;) {
+                    if (off && pos < size)
+                        s[pos++] = 0;
+                    if (file.size - off < 11 || std::memcmp(data + off, "#! rnews ", 9))
+                        return false;
+                    off += 9;
+                    auto number = [&](U &p) {
+                        U result = 0;
+                        while (p < file.size && data[p] >= '0' && data[p] <= '9')
+                            result = 10 * result + data[p++] - '0';
+                        return result;
+                    };
+                    U len = number(off);
+                    if (off >= file.size || data[off++] != 10 || !len || len > file.size - off)
+                        return false;
+                    U end = off + len, k = off, body = off;
+                    while (k + 8 < end && std::memcmp(data + k, "\nLines: ", 8))
+                        ++k;
+                    k += 8;
+                    while (body + 1 < end && (data[body] != 10 || data[body + 1] != 10))
+                        ++body;
+                    if (k >= body || body + 1 >= end)
+                        return false;
+                    U after = k;
+                    int lines = int(number(after));
+                    if (after > body || after == k || data[after] != 10)
+                        return false;
+                    int delta = int(std::count(data + body + 2, data + end, 10)) - lines;
+                    if (delta <= -64 || delta > 191 || pos + (k - off) + 1 + (end - after) > size)
+                        return false;
+                    std::memcpy(s + pos, data + off, k - off);
+                    pos += k - off;
+                    s[pos++] = 64 + delta;
+                    std::memcpy(s + pos, data + after, end - after);
+                    pos += end - after;
+                    off = end;
+                }
+                if (pos != size)
+                    return false;
+            }
+            for (U i = 0; i < size; ++i)
+                s[i] = model.process(coder, encoding ? s[i] : 0);
+            s[size] = 0;
+            U out = 0;
+            if constexpr (encoding) {
+                std::memcpy(s + size + 1, data, file.size);
+            }
+            for (U j = 0; j < size; ++j) {
+                U end = j, k = 0, body = 0;
+                int lines = 0;
+                while (s[end]) {
+                    if (!body && end + 8 < size && !std::memcmp(s + end, "\nLines: ", 8))
+                        k = end + 8;
+                    if (body)
+                        lines += s[end] == 10;
+                    else if (end > j && s[end - 1] == 10 && s[end] == 10)
+                        body = 1;
+                    ++end;
+                }
+                if (!k || k >= end)
+                    return false;
+                char a[32], b[32];
+                int m = std::snprintf(a, 32, "%d", lines + 64 - s[k]);
+                int n = std::snprintf(b, 32, "#! rnews %u\n", end - j + m - 1);
+                if (out + n + m + end - j - 1 > file.size)
+                    return false;
+                std::memcpy(data + out, b, n);
+                std::memcpy(data + out + n, s + j, k - j);
+                std::memcpy(data + out + n + k - j, a, m);
+                std::memcpy(data + out + n + k - j + m, s + k + 1, end - k - 1);
+                out += n + m + end - j - 1;
+                j = end;
+            }
+            if (out != file.size)
+                return false;
+            if constexpr (encoding) {
+                if (std::memcmp(s + size + 1, data, file.size))
+                    return false;
+            }
             data += file.size;
             continue;
         }

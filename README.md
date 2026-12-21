@@ -1,8 +1,8 @@
 # Calgary self-extractor
 
-The verified `build/source.7z` archive is **560,150 bytes**, down
-2,440 bytes from `b2d6845`. Reaching strictly below 550,000 bytes
-requires another 10,151 bytes of savings.
+The verified `build/source.7z` archive is **559,835 bytes**, down
+315 bytes from `9c4bfc3`. Reaching strictly below 550,000 bytes
+requires another 9,836 bytes of savings.
 
 The archive contains `d.cpp`, a C++17 decoder, and `d`, its only input.
 Together they reconstruct the 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html)
@@ -30,20 +30,14 @@ one thread, checks the input length and creates output files exclusively.
 
 The [challenge rules](https://mattmahoney.net/dc/calgary.html) allow a
 C++ program with a single input file. They specify six hours on a Core
-i7 M620 with 4 GB of memory. The 560,150-byte archive is 7,697 bytes
+i7 M620 with 4 GB of memory. The 559,835-byte archive is 8,012 bytes
 smaller than the 567,847-byte entry listed on December 19, 2026.
 
-Both the packaged source decoder and the native Linux self-extractor
-at `9c4bfc3` reproduced all 14 files byte for byte. The source decoder
-also matched the published SHA-256 for the files in alphabetical order.
-
-| Linux extraction | Elapsed | Peak resident bytes |
-| --- | ---: | ---: |
-| C++ from `source.7z` | 30 min 34 s | 2,933,518,336 |
-| Native executable | 29 min 51 s | 2,932,580,352 |
-
-Both tests ran on a Ryzen 9 7950X under WSL2 with a 3,500 MiB virtual
-memory limit per process and a six-hour timeout. The decoder builds
+On a Ryzen 9 7950X running Ubuntu under WSL2, the archived C++ decoder
+restored all 14 files byte for byte in **22 minutes 38 seconds**. The
+concatenated output in alphabetical order also matched the published
+SHA-256. Peak resident memory was 2,932,867,072 bytes. The test used
+a 3,500 MiB virtual memory limit and a six-hour timeout. The build
 targeted Westmere. Runtime on the judge's Core i7 M620 remains unmeasured.
 
 The four LSTMs use about 943 MB for their sparse embeddings and
@@ -55,15 +49,17 @@ including both of those tables, total about 3.0 GB. See
 
 | Contents | Format | Bytes |
 | --- | --- | ---: |
-| Decoder source and coded input | 7z, PPMd and store | 560,150 |
-| Decoder source and coded input | ZIP | 561,404 |
-| Linux x86-64 self-extractor | 7z, level 9 | 577,967 |
+| Decoder source and coded input | 7z, PPMd and store | 559,835 |
+| Decoder source and coded input | ZIP | 561,117 |
+| Linux x86-64 self-extractor | 7z, level 9 | 577,991 |
 | Linux x86-64 self-extractor | Unwrapped | 612,568 |
 
-The 7z entry contains 550,618 bytes of coded data, 9,406 bytes of
+The 7z entry contains 550,058 bytes of coded data, 9,651 bytes of
 compressed C++ and 126 bytes of headers. Its SHA-256 is
-`9ad987ec0c4fd4eee46deb88766c05cf3586339183164beedcaf95d78aa75a62`.
-The builds used GCC 11.4 and p7zip 16.02 on x86-64 Linux.
+`922fc61e732436e93b2921bac83e829a582e78a914acaaeb0d7d464d9eef35a2`.
+This hash identifies the Linux package built with GCC 11.4 and
+p7zip 16.02. Repacking on macOS produced identical files and total
+size with different archive metadata.
 
 ## Build and verify
 
@@ -109,7 +105,7 @@ make CXX=g++ ENCODE_FLAGS="-march=native -fopenmp" SEVENZIP=7z check-size
 ```
 
 The encoder trains the four independent LSTMs in parallel and combines
-their predictions in a fixed order. This build took 1,254 seconds on
+their predictions in a fixed order. The encode took 867 seconds on
 a Ryzen 9 7950X under WSL2 with other trials running. The source
 decoder in the archive stays single-threaded.
 
@@ -153,11 +149,15 @@ coding interval.
   A separate model restores 691 plus signs and their following newlines
   after the language model has read the joined text.
 - News, bibliography and program files use header, number, delimiter
-  and bracket contexts.
+  and bracket contexts. Each `news` article gets a boundary marker
+  between it and the next article. The decoder derives the byte count
+  from those boundaries and restores the line count using a correction.
 - Object files use 16-bit instruction and operand histories. Two common
   opcode/operand pairs in `obj2` fit in unused word ranges. After the
   first 36,000 bytes, the decoder can also restore paired loop offsets,
   common branch targets and references to strings and numeric constants.
+  The predictors compensate for the odd number of bytes removed from
+  `news` so that the object files retain their instruction alignment.
 - Five recursive least-squares predictors estimate the next `geo`
   sample. The decoder adjusts their weights using the probability each
   assigned to the recovered value. Headers go through the byte models.

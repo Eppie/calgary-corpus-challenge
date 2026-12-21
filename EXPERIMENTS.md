@@ -5,7 +5,35 @@ A package includes everything needed for extraction on the tested platform,
 including either the executable or the C++ decoder. The target applies to
 the package.
 
-## Branches, split words and seismic samples
+## Article lengths and object alignment
+
+The `news` transform reconstructs 241 article lengths from boundaries.
+Only 27 articles have line counts that differ from the number of body
+newlines. The transformed file has 373,828 bytes, down 3,281. At the
+start of `obj1` the global position is now odd. The object model
+pairs the wrong bytes unless it compensates for that shift.
+
+| Complete run | Stream | PPMd source | Headers | Archive |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline at `9c4bfc3` | 550,618 | 9,406 | 126 | 560,150 |
+| Rebuild article counts | 551,107 | 9,647 | 126 | 560,880 |
+| Keep a final article delimiter | 550,062 | 9,648 | 126 | 559,836 |
+| Adjust binary positions by one | 550,058 | 9,651 | 126 | 559,835 |
+
+Adding one to the position before extracting the low one or two bits
+restores both phases because 3,281 is congruent to one modulo four.
+This saved 1,049 stream bytes against the initial article transform
+with four additional bytes of compressed source. Both alignment
+variants passed full extraction in Linux. The smaller version took
+1,358.43 seconds with 2,864,128 KiB peak resident memory.
+
+Adjusting mixer error decay to 0.9998 and the normalization constant
+to 800 saved 275 bytes on `book1` in a separate experiment starting
+at `9c4bfc3`. Applying the same settings throughout the corpus grew
+the archive by 742 bytes to 560,892. The best adaptive neural cache
+trial saved 92 bytes on `book1` before accounting for source size.
+
+## Branches, split words and seismic samples at `9c4bfc3`
 
 | Complete run | Coded data | PPMd source | Headers | Total |
 | --- | ---: | ---: | ---: | ---: |

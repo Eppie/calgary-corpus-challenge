@@ -18,7 +18,7 @@ def compact(source):
     # Reserve C++ syntax and library names.
     keep = set("""
         namespace size_t uint16_t uint64_t clamp log exp sqrt abs min max
-        memcpy memset strcmp strncmp fopen fread fwrite fclose getc
+        snprintf memcmp memcpy memset strcmp strncmp fopen fread fwrite fclose getc
         static constexpr inline unsigned int char short bool void auto if else for
         template class struct operator do while continue return break nullptr false
         true sizeof using float double long new delete this public private default
