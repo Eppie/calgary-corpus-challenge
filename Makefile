@@ -68,7 +68,7 @@ test: build/entry.zpaq
 source: build/source.zip build/source.zpaq build/source.7z
 	@wc -c $^
 
-build/source.zip: source_archive.py extract.cpp codec.hpp build/files.inc build/corpus.inc
+build/source.zip: source_archive.py source_decoder.cpp codec.hpp build/files.inc build/corpus.inc
 	python3 source_archive.py $@.tmp
 	@mv $@.tmp $@
 
@@ -90,6 +90,7 @@ build/source.7z: build/source.zip
 	  mv "$$dir/source.7z" source.7z; rm "$$dir/d.cpp" "$$dir/d"; rmdir "$$dir"
 
 test-source: build/source.zpaq build/source.zip build/source.7z
+	@test "$$(wc -c < build/source.7z)" -lt 565000 || { echo "Archive must be under 565,000 bytes"; exit 1; }
 	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	  zpaq x $< -to "$$dir/" -t1; \
 	  for name in d.cpp d; do \

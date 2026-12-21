@@ -17,6 +17,8 @@ def compact(source):
     # Shorten identifiers consistently throughout this one translation unit.
     # Reserve C++ syntax, library names and the ARM intrinsics.
     keep = set("""
+        namespace dispatch_apply size_t uint16_t uint64_t clamp log exp sqrt abs min max
+        memcpy memset strcmp strncmp fopen fread fwrite fclose getc
         static constexpr inline unsigned int char short bool void auto if else for
         template class struct operator do while continue return break nullptr false
         true sizeof using float double long new delete this public private default
@@ -60,29 +62,31 @@ def specialize(source):
     source = re.sub(r'encoding \? [^;]*? : 0\)', '0)', source)
     source = re.sub(r'    static int unpack\(unsigned raw\) \{.*?\n    \}', '', source, flags=re.S)
     source = source.replace('int v = unpack(raw);', 'int v = 0;')
-    source = source.replace('unsigned process(Coder &coder, unsigned raw)', 'unsigned process(Coder &coder, unsigned)')
-    source = source.replace('bool encoding, class Coder', 'class Coder')
-    source = source.replace('process<encoding>', 'process').replace('process_corpus<false>', 'process_corpus')
+    source = source.replace('template <bool encoding, class Coder>', '')
+    source = source.replace('template <class Coder>', '')
+    source = source.replace('process<encoding>', 'process')
     if 'encoding' in source or 'unpack(' in source:
         raise ValueError('Update source specialization for the new codec layout')
-    return source
+
+    # Use the aliases in the standalone decoder. The shared header still
+    # checks layout and alignment when compiling the full encoder.
+    source = re.sub(r'static_assert\(.*?;', '', source)
+    source = source.replace('alignas(16)', '')
+    source = source.replace('std::uint32_t', 'U').replace('std::uint8_t', 'C')
+    source = source.replace('unsigned char', 'C').replace('unsigned int', 'U')
+    return re.sub(r'\bunsigned\b', 'U', source).replace('std::', '')
 
 
 def write_entry(path):
-    header = Path('codec.hpp').read_text().replace('#pragma once', '')
+    header = Path('codec.hpp').read_text()
+    # The standalone Coder already includes the interval operations.
+    header = header[header.index('struct Counts'):]
     header = header.replace('#include "files.inc"', Path('build/files.inc').read_text())
     raw = Path('build/corpus.inc').read_text()
     payload = bytes.fromhex(''.join(re.findall(r'0x([0-9a-f]{2}),', raw)))
-    external = f'static unsigned char compressed[{len(payload)}];\n'
-    source = Path('extract.cpp').read_text().replace('#include "codec.hpp"', header)
-    source = source.replace('#include "corpus.inc"', external)
-    source = source.replace('int main() {', '''int main(int argc, char** argv) {
-        if (argc != 2) return 1;
-        auto in = std::fopen(argv[1], "rb");
-        if (!in || std::fread(compressed, 1, sizeof compressed, in) != sizeof compressed
-            || std::getc(in) != EOF || std::fclose(in)) return 1;
-    ''')
-    source = '#pragma clang fp contract(off)\n' + compact(specialize(source))
+    source = Path('source_decoder.cpp').read_text().replace('PAYLOAD_SIZE', str(len(payload)))
+    source = source.replace('#include "codec.hpp"', specialize(header))
+    source = '#pragma clang fp contract(off)\n' + compact(source)
     with ZipFile(path, 'w') as archive:
         archive.writestr(ZipInfo('d.cpp'), source, compress_type=ZIP_DEFLATED, compresslevel=9)
         # The arithmetic-coded data is already dense. Store it verbatim.
