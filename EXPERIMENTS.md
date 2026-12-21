@@ -124,6 +124,24 @@ The transformed stream fell from 85,682 to 85,077 bytes. A C++ test
 restored the exact file and added about 236 bytes of compressed source.
 Grouping headers and bodies separately saved only 434 stream bytes.
 
+The first full run with the transformed `news` produced 551,107 coded
+bytes and a 560,880-byte archive. That is 489 extra stream bytes and
+241 extra bytes of compressed source compared with `9c4bfc3`. The
+transformation removes 3,281 bytes before entropy coding. Because the
+object predictors use the low bits of the global byte position, this
+also changes how they group the later object files into 16-bit words.
+
+The neural cache retrieved up to 128 previous positions with the same
+word prefix and weighted their continuations by the similarity of 128
+LSTM activations. At a 7.8125% mixture weight, it saved an estimated
+837 bytes in the single-network test. The full four-network mixer
+with line recovery instead went from 182,912 to 183,086 bytes on
+`book1`. Giving each match equal weight cost 1,269 bytes. At about
+1.95% neural cache weight, the estimated saving was 43 bytes before
+the extra decoder code. Of nine changes to the way the mixer used the
+four network outputs, supplying the smallest and largest log odds
+alongside the mean gave the best result at 182,898 bytes.
+
 ## Scanned page in `pic` at `b2d6845`
 
 The 513,216 bytes represent a 1,728 × 2,376 monochrome fax. Each row

@@ -1,6 +1,6 @@
 # Calgary self-extractor
 
-The complete `build/source.7z` candidate is **560,150 bytes**, down
+The verified `build/source.7z` archive is **560,150 bytes**, down
 2,440 bytes from `b2d6845`. Reaching strictly below 550,000 bytes
 requires another 10,151 bytes of savings.
 
@@ -30,12 +30,21 @@ one thread, checks the input length and creates output files exclusively.
 
 The [challenge rules](https://mattmahoney.net/dc/calgary.html) allow a
 C++ program with a single input file. They specify six hours on a Core
-i7 M620 with 4 GB of memory. The 560,150-byte archive is 7,697 bytes smaller than the
-567,847-byte entry listed on December 19, 2026.
+i7 M620 with 4 GB of memory. The 560,150-byte archive is 7,697 bytes
+smaller than the 567,847-byte entry listed on December 19, 2026.
 
-Full Linux extraction checks for this candidate are pending. The
-previous 562,590-byte version passed them. Runtime on the judge's
-Core i7 M620 remains unmeasured.
+Both the packaged source decoder and the native Linux self-extractor
+at `9c4bfc3` reproduced all 14 files byte for byte. The source decoder
+also matched the published SHA-256 for the files in alphabetical order.
+
+| Linux extraction | Elapsed | Peak resident bytes |
+| --- | ---: | ---: |
+| C++ from `source.7z` | 30 min 34 s | 2,933,518,336 |
+| Native executable | 29 min 51 s | 2,932,580,352 |
+
+Both tests ran on a Ryzen 9 7950X under WSL2 with a 3,500 MiB virtual
+memory limit per process and a six-hour timeout. The decoder builds
+targeted Westmere. Runtime on the judge's Core i7 M620 remains unmeasured.
 
 The four LSTMs use about 943 MB for their sparse embeddings and
 optimizer state. The history table takes 1,611 MB. The main allocations,
