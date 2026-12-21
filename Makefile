@@ -5,13 +5,19 @@ names := $(sort $(pack_order))
 sha256 := 3a1586fb28c0d9b767e561b604092ce73336cd3eedc5df0f29c9db1a63f0f124
 
 # Both halves must round the floating-point mixer updates the same way.
-common := -std=c++17 -ffp-contract=off -Wall -Wextra -Ibuild
+common := -std=c++17 -ffp-contract=off -fno-math-errno -Wall -Wextra -Ibuild
 
 .PHONY: all test archives
 all: build/calgary
 
-build/calgary: extract.cpp codec.hpp build/files.inc build/corpus.inc
-	$(CXX) $(common) -Oz -fno-exceptions -fno-rtti -Wl,-x,-dead_strip,-no_function_starts $< -o $@
+ifeq ($(shell uname -s),Darwin)
+strip_flags := -Wl,-x,-dead_strip,-no_function_starts
+else
+strip_flags := -s
+endif
+
+build/calgary: extract.cpp codec.hpp build/files.inc build/corpus.inc Makefile
+	$(CXX) $(common) -O3 -fno-exceptions -fno-rtti $(strip_flags) $< -o $@
 
 build/encode: encode.cpp codec.hpp build/files.inc Makefile
 	@mkdir -p build
@@ -89,16 +95,38 @@ build/source.7z: build/source.zip
 	    $(SEVENZIP) a $(seven_flags) -mx=0 source.7z d); \
 	  mv "$$dir/source.7z" source.7z; rm "$$dir/d.cpp" "$$dir/d"; rmdir "$$dir"
 
-test-source: build/source.zpaq build/source.zip build/source.7z
+.PHONY: check-size test-linux
+check-size: build/source.7z
 	@test "$$(wc -c < build/source.7z)" -lt 565000 || { echo "Archive must be under 565,000 bytes"; exit 1; }
+
+test-source: build/source.zpaq build/source.zip check-size
 	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
-	  zpaq x $< -to "$$dir/" -t1; \
+	  bsdtar -xf build/source.7z -C "$$dir"; \
+	  mkdir "$$dir/other"; zpaq x $< -to "$$dir/other/" -t1; \
 	  for name in d.cpp d; do \
 	    unzip -p build/source.zip "$$name" | cmp - "$$dir/$$name"; \
-	    bsdtar -xOf build/source.7z "$$name" | cmp - "$$dir/$$name"; \
+	    cmp "$$dir/other/$$name" "$$dir/$$name"; \
 	  done; \
-	  (cd "$$dir" && $(CXX) -std=c++17 -ffp-contract=off -O3 d.cpp -o restore && ./restore d); \
+	  (cd "$$dir" && $(CXX) -std=c++17 -ffp-contract=off -fno-math-errno -O3 d.cpp -o restore && ./restore d); \
 	  for name in $(names); do cmp "corpus/$$name" "$$dir/$$name"; done; \
 	  cd "$$dir"; \
 	  test "$$(cat $(names) | shasum -a 256)" = "$(sha256)  -"; \
 	  echo "Source decoder produced all 14 files and the expected SHA-256."
+
+# Run only the two archive members in a 64-bit Intel Linux container. A
+# separate host-side comparison keeps the originals outside the container.
+LINUX_IMAGE ?= gcc:12.4
+test-linux: check-size
+	@set -e; dir=$$(mktemp -d "$$PWD/build/linux.XXXXXX"); trap 'rm -rf "$$dir"' EXIT; \
+	  bsdtar -xf build/source.7z -C "$$dir"; \
+	  docker run --rm --platform linux/amd64 --network none \
+	    --memory=3500m --memory-swap=3500m -v "$$dir:/entry" -w /entry \
+	    --user "$$(id -u):$$(id -g)" $(LINUX_IMAGE) bash -ec ' \
+	      uname -m && g++ --version | head -1; \
+	      g++ -std=c++17 -O3 -march=westmere -ffp-contract=off -fno-math-errno d.cpp -o restore; \
+	      time timeout 6h ./restore d; \
+	      if test -r /sys/fs/cgroup/memory.peak; then echo "Peak container bytes $$(cat /sys/fs/cgroup/memory.peak)"; fi'; \
+	  for name in $(names); do cmp "corpus/$$name" "$$dir/$$name"; done; \
+	  cd "$$dir"; \
+	  test "$$(cat $(names) | shasum -a 256)" = "$(sha256)  -"; \
+	  echo "Linux decoder produced all 14 files and the expected SHA-256."

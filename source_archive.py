@@ -15,19 +15,19 @@ def compact(source):
         r'\s+|\w+|.'
     )
     # Shorten identifiers consistently throughout this one translation unit.
-    # Reserve C++ syntax, library names and the ARM intrinsics.
+    # Reserve C++ syntax and library names.
     keep = set("""
-        namespace dispatch_apply size_t uint16_t uint64_t clamp log exp sqrt abs min max
+        namespace size_t uint16_t uint64_t clamp log exp sqrt abs min max
         memcpy memset strcmp strncmp fopen fread fwrite fclose getc
         static constexpr inline unsigned int char short bool void auto if else for
         template class struct operator do while continue return break nullptr false
         true sizeof using float double long new delete this public private default
-        static_assert const std main stderr EOF UINT32_MAX alignas float32x4_t
+        static_assert const std main stderr EOF UINT32_MAX alignas
     """.split())
     keep.update(re.findall(r'std::(\w+)', source))
     names = dict.fromkeys(
         t for t in tokens.findall(source)
-        if t[0].isalpha() and t not in keep and not t.endswith('_f32')
+        if t[0].isalpha() and t not in keep
     )
     letters = string.ascii_letters
     options = list(letters) + [a + b for a in letters for b in letters]
@@ -86,7 +86,7 @@ def write_entry(path):
     payload = bytes.fromhex(''.join(re.findall(r'0x([0-9a-f]{2}),', raw)))
     source = Path('source_decoder.cpp').read_text().replace('PAYLOAD_SIZE', str(len(payload)))
     source = source.replace('#include "codec.hpp"', specialize(header))
-    source = '#pragma clang fp contract(off)\n' + compact(source)
+    source = compact(source)
     with ZipFile(path, 'w') as archive:
         archive.writestr(ZipInfo('d.cpp'), source, compress_type=ZIP_DEFLATED, compresslevel=9)
         # The arithmetic-coded data is already dense. Store it verbatim.

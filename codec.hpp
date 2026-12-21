@@ -1,8 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <dispatch/dispatch.h>
-#include <arm_neon.h>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
@@ -57,22 +55,24 @@ constexpr int N = 88, D = N * 4 + 16, M = 32;
 // N bit histories contribute four features each. The last 16 slots
 // include byte predictions, match strength and context metadata.
 // M logistic regressions run per bit. Pad each row for SIMD loads.
+// Use eight independent accumulators so compilers can vectorize the
+// inner loops without reassociating sums. The reduction order is fixed.
+inline float reduce(float *v) {
+    return ((v[0] + v[4]) + (v[1] + v[5])) + ((v[2] + v[6]) + (v[3] + v[7]));
+}
 struct Mixer {
-    static_assert(D % 16 == 0);
+    static_assert(D % 8 == 0);
     alignas(16) float w[D];
     float dot(const float *x) {
-        float32x4_t a = vdupq_n_f32(0), b = a, c = a, d = a;
-        for (int i = 0; i < D; i += 16) {
-            a = vfmaq_f32(a, vld1q_f32(w + i), vld1q_f32(x + i));
-            b = vfmaq_f32(b, vld1q_f32(w + i + 4), vld1q_f32(x + i + 4));
-            c = vfmaq_f32(c, vld1q_f32(w + i + 8), vld1q_f32(x + i + 8));
-            d = vfmaq_f32(d, vld1q_f32(w + i + 12), vld1q_f32(x + i + 12));
-        }
-        return vaddvq_f32(vaddq_f32(vaddq_f32(a, b), vaddq_f32(c, d)));
+        float v[8] = {};
+        for (int i = 0; i < D; i += 8)
+            for (int j = 0; j < 8; j++)
+                v[j] += w[i + j] * x[i + j];
+        return reduce(v);
     }
     void train(const float *x, float err) {
-        for (int i = 0; i < D; i += 4)
-            vst1q_f32(w + i, vfmaq_n_f32(vld1q_f32(w + i), vld1q_f32(x + i), err));
+        for (int i = 0; i < D; i++)
+            w[i] += x[i] * err;
     }
 };
 struct State {
@@ -89,8 +89,8 @@ struct Ppm {
         unsigned char value, count;
     };
     static constexpr int depth = 10;
-    // Each byte creates at most depth+1 nodes. Skip pic and geo samples.
-    static constexpr U capacity = 30000000;
+    // The Calgary run uses 8,063,757 nodes. Bound the pool for a 4 GB host.
+    static constexpr U capacity = 9000000;
     Node nodes[capacity];
     U active[depth + 1], available = 0;
     float prob[512];
@@ -258,21 +258,37 @@ struct Geo {
 
 // Online byte LSTM with sparse N-gram input weights.
 struct RNN {
-    static_assert(sizeof(float) == 4);
+    static_assert(sizeof(float) == 4 && sizeof(U) == 4);
     // Hidden width, four gates, backpropagation window and number of
     // input embeddings. Both passes reduce in blocks of eight floats.
     static constexpr int H = 224, K = 4 * H, T = 16, Q = 14;
-    static constexpr U rowCount = (1u << 18) + 256;
+    static constexpr U rowCount = (1u << 16) + 256;
     struct Frame {
         U ids[Q];
         float x[K], h[H], c[H], err[256];
     } f[T + 1];
+    // Store the high half of a binary32 value with rounding. Access the
+    // bit pattern through memcpy so the same code works on GCC and Clang.
+    struct BFloat16 {
+        std::uint16_t top;
+        operator float() const {
+            U bits = U(top) << 16;
+            float x;
+            std::memcpy(&x, &bits, 4);
+            return x;
+        }
+        void operator=(float x) {
+            U bits;
+            std::memcpy(&bits, &x, 4);
+            top = (bits + 32768) >> 16;
+        }
+    };
     struct Row {
-        float w[K], v[K];
+        BFloat16 w[K], v[K];
         void step(float *e, float rate) {
             for (int i = 0; i < K; ++i) {
                 v[i] = v[i] * .9999f + e[i] * e[i];
-                w[i] += rate * e[i] / std::sqrt(.00005f + v[i]);
+                w[i] = w[i] + rate * e[i] / std::sqrt(.00005f + v[i]);
             }
         }
     };
@@ -327,19 +343,17 @@ struct RNN {
     // reductions regardless of optimization level.
     template <int S> static void forward_mat(int count, const float *h, const float *w, float *b) {
         for (int i = 0; i < count; i++)
-            for (int j = 0; j < S; j += 4)
-                vst1q_f32(b + j, vfmaq_n_f32(vld1q_f32(b + j), vld1q_f32(w + i * S + j), h[i]));
+            for (int j = 0; j < S; j++)
+                b[j] += w[i * S + j] * h[i];
     }
     template <int S> static float back(float *g, const float *w, float a, const float *e) {
-        float32x4_t p = vdupq_n_f32(0), q = p;
-        for (int j = 0; j < S; j += 8) {
-            auto x = vld1q_f32(e + j), y = vld1q_f32(e + j + 4);
-            p = vfmaq_f32(p, x, vld1q_f32(w + j));
-            q = vfmaq_f32(q, y, vld1q_f32(w + j + 4));
-            vst1q_f32(g + j, vfmaq_n_f32(vld1q_f32(g + j), x, a));
-            vst1q_f32(g + j + 4, vfmaq_n_f32(vld1q_f32(g + j + 4), y, a));
-        }
-        return vaddvq_f32(vaddq_f32(p, q));
+        float v[8] = {};
+        for (int i = 0; i < S; i += 8)
+            for (int j = 0; j < 8; j++) {
+                v[j] += e[i + j] * w[i + j];
+                g[i + j] += e[i + j] * a;
+            }
+        return reduce(v);
     }
     static float tanh1(float x) {
         x = std::clamp(x, -4.f, 4.f);
@@ -354,11 +368,13 @@ struct RNN {
         Frame &b = f[++t];
         constexpr U order[][Q] = {{1, 14, 15, 16, 17, 24, 25, 28, 40, 41, 42, 43, 44, 45},
                                   {1, 2, 3, 4, 14, 5, 15, 6, 16, 24, 25, 26, 27, 28},
-                                  {1, 2, 3, 4, 14, 5, 15, 6, 18, 19, 20, 21, 30, 31}};
+                                  {1, 14, 15, 16, 17, 24, 25, 26, 27, 28, 47, 51, 53, 60},
+                                  {1, 2, 3, 14, 15, 16, 19, 24, 25, 30, 41, 42, 43, 47}};
         for (int i = 0; i < Q; i++) {
-            U key = ctx[order[index][i]] + i * 0x9e3779b9u;
+            // Salt each network's embedding map to decorrelate collisions.
+            U key = ctx[order[index][i]] + i * 0x9e3779b9u + initial * 53323;
             key = (key ^ (key >> 16)) * 0x7feb352d;
-            b.ids[i] = i == 0 ? ctx[1] : 256 + ((key ^ (key >> 15)) & ((1 << 18) - 1));
+            b.ids[i] = i == 0 ? ctx[1] : 256 + ((key ^ (key >> 15)) & ((1 << 16) - 1));
             for (int j = 0; j < K; j++)
                 b.x[j] = (i ? b.x[j] : 0) + rows[b.ids[i]].w[j];
         }
@@ -375,8 +391,10 @@ struct RNN {
         for (float &v : b.err)
             v = 0;
         forward_mat<W>(H, b.h, o.w, b.err);
+        // Use the double libm functions before narrowing to float. The
+        // single-precision variants can round differently across systems.
         for (int j = 0; j < 256; j++)
-            pred[256 + j] = std::exp(std::clamp(b.err[j], -30.f, 30.f));
+            pred[256 + j] = std::exp(double(std::clamp(b.err[j], -30.f, 30.f)));
         for (int j = 255; j >= 1; j--)
             pred[j] = pred[2 * j] + pred[2 * j + 1];
         for (int j = 0; j < W; j++)
@@ -417,12 +435,13 @@ struct RNN {
 };
 
 struct Model {
-    RNN net[3] = {1962, 3188, 3801};
+    static constexpr U networks = 4;
+    RNN net[networks] = {1962, 3188, 8092, 8705};
     U target = 0;
     Ppm ppm;
     static constexpr U slots = 1u << 22;
     static constexpr U mask = slots - 1;
-    // Keep the table off the static image on macOS.
+    // Allocate the main history table separately from the model.
     Bucket *table = new Bucket[1u << 25]();
     Mixer mixers[146000];
     float acc[146000];
@@ -430,8 +449,6 @@ struct Model {
     float mix3[4096][M], mix4[4096][M];
     State st[N][2048];
     float logs[256], odds[4097], sigmoid[8193];
-    float calibrate[65536][32];
-    float adjust[20480][32];
 
     U pos = 0, match = 0, length = 0, word = 0, last = 0, last2 = 0, classes = 0, space = 0,
       line = 0;
@@ -443,7 +460,7 @@ struct Model {
     bool pic = false, binary = false;
 
     bool fields = false;
-    // All files share the history tables. Only the LSTM starts over
+    // All files share the history tables. Only the LSTMs start over
     // when the corpus switches from text to object code.
     void start_file(const char *name) {
         if (!std::strcmp(name, "obj1"))
@@ -843,31 +860,31 @@ struct Model {
         if (word)
             positions[word & 65535] = pos;
         if (binary) {
-            // Only the 14..21, 24..31 and 40..45 input slots can be
-            // read by the networks before the mixer replaces 14..55.
+            // Supply stride contexts to the LSTMs before the mixer
+            // replaces slots 14..55 with instruction features.
             U phase = pos & 3;
-            U bin[] = {d, back(8), d * 256 + back(8), d * 256 + a,
-                       b * 256 + d, phase, phase * 256 + a, phase * 256 + d};
-            U other[] = {back(8) * 256 + a, back(16), back(6), back(8) * 256 + back(16),
-                         b * 256 + d, b * 256 + back(6), h[2] * 256 + d, a * 256 + back(6)};
+            U bin[] = {d,           back(8), d * 256 + back(8), d * 256 + a,
+                       b * 256 + d, phase,   phase * 256 + a,   phase * 256 + d};
+            U other[] = {back(8) * 256 + a,        back(16),         back(6),
+                         back(8) * 256 + back(16), b * 256 + d,      b * 256 + back(6),
+                         h[2] * 256 + d,           a * 256 + back(6)};
             for (int i = 0; i < 8; i++) {
                 ctx[14 + i] = bin[i] + 0xc381ac91;
                 ctx[24 + i] = other[i] + 0x72fa63;
                 ctx[40 + i] = back(2 * i + 2) * 257 + back(2 * i + 4);
             }
         }
-        // The LSTM sees the original contexts. File-specific patterns below
+        // Each LSTM sees the original contexts. File-specific patterns below
         // are additional signals for the bit mixers.
         if (!pic) {
-            // Train on the previous byte and predict the next one in a
-            // single parallel pass. dispatch_apply joins before mixing.
-            const U *inputs = ctx;
-            dispatch_apply(3, nullptr, ^(std::size_t k) {
+            // Update with the previous byte, then combine the predictions
+            // in a fixed order. The four networks have independent state.
+            for (U k = 0; k < networks; k++) {
                 auto &model = net[k];
                 if (model.t)
                     model.update(target);
-                model.forward(inputs, k);
-            });
+                model.forward(ctx, k);
+            }
         }
         if (binary) {
             U q = pos & 1, key = q ? a + 1 : 0;
@@ -997,10 +1014,10 @@ struct Model {
                     float z = 0;
                     for (auto &model : net) {
                         float p = model.pred[prefix * 2 + 1] / model.pred[prefix];
-                        z += std::log((p + 1e-7f) / (1 - p + 1e-7f));
+                        z += float(std::log((p + 1e-7) / (1 - p + 1e-7)));
                     }
-                    z /= 3;
-                    float rn = 1.f / (1.f + std::exp(-z));
+                    z /= networks;
+                    float rn = 1.f / (1.f + float(std::exp(-double(z))));
                     x[D - 16] = odds[int(4096 * rn + .5f)] * 2.f;
                     x[D - 15] = (rn - .5f) * 5;
                 }
@@ -1089,15 +1106,10 @@ struct Model {
                 for (int k = 0; k < D; k++)
                     norm += x[k] * x[k];
                 float scale = std::sqrt(800.f / (norm + 120.f));
-                float initial = squash(sum);
-                int bin = std::clamp(int(16 + sum * 1.7f), 0, 31);
-                float &correct = calibrate[(a << 8) + prefix][bin];
-                float &corr = adjust[(order << 11) + (s << 8) + prefix][bin];
-                float p = squash(sum + (correct + corr));
+                float p = squash(sum);
                 unsigned p0 = std::clamp(int((1 - p) * 65536 + .5f), 1, 65535);
                 unsigned bit = coder.bit(p0, (input >> s) & 1);
-                correct += ((bit - p) - correct * .002f) * 0.024f;
-                corr += ((bit - p) - corr * .002f) * 0.024f;
+
                 // Train both layers only after the real bit is known.
                 for (int j = 0; j < M; ++j) {
                     // Combine each expert's own error with the gradient
@@ -1113,7 +1125,7 @@ struct Model {
                                                                   : .0002f) +
                                                 joint * 0.045f) *
                                                (j < 4 ? .65f : 1.1f));
-                    float delta = z[j] * (bit - initial) * .00005f;
+                    float delta = z[j] * (bit - p) * .00005f;
                     blend[j] += delta;
                     b2[j] += delta;
                     b3[j] += delta;
@@ -1173,7 +1185,7 @@ struct Breaks {
     float logs[65536];
     Breaks() {
         for (int i = 0; i < 65536; i++)
-            logs[i] = std::log(i + .2f);
+            logs[i] = std::log(i + .2);
     }
 
     template <class Coder>
@@ -1188,7 +1200,7 @@ struct Breaks {
             x[i] = logs[n[1]] - logs[n[0]];
             z += x[i] * (w[0][i] + row[i]);
         }
-        float p = 1 / (1 + std::exp(-z));
+        float p = 1 / (1 + float(std::exp(-double(z))));
         int b = coder.bit(std::clamp(int(65536 * (1 - p) + .5), 1, 65535), value);
         for (int i = 0; i < 24; i++) {
             auto &n = c[i]->n;

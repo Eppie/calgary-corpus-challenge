@@ -1,12 +1,10 @@
 // Template for the standalone entry. source_archive.py supplies the array
 // size and the decoder-only portion of the shared model.
 #include <algorithm>
-#include <arm_neon.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <dispatch/dispatch.h>
 
 using namespace std;
 using U = unsigned;

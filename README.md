@@ -1,101 +1,110 @@
 # Calgary self-extractor
 
-This C++17 codec reconstructs the 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html)
-files. The complete `build/source.7z` archive is **564,966 bytes**,
-34 bytes under the 565,000-byte target. It contains the C++ decoder and
-one binary input. Compile the decoder once, then run it in the directory
-where you want the files. See [Extract](#extract) for commands.
+The complete `build/source.7z` entry is **564,553 bytes**, 447 bytes under
+the 565,000-byte goal. It contains `d.cpp`, a C++17 decoder, and `d`, its
+only input. Together they reconstruct the 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html)
+files, totaling 3,141,622 bytes.
 
-The codec implements its own models, online training and arithmetic coding.
-External archivers only package the finished executable or the decoder
-source and its coded input. The networks learn from recovered bytes. The
-source includes all constants, including 26 fitted letter widths.
+## Extract the challenge entry
+
+Run in a new directory with the archive one level above it. These commands
+target the instruction set of the Intel Core i7 M620. On Apple Silicon,
+omit `-march=westmere` and use Apple Clang. Either `bsdtar` or `7zz x` can
+unpack the archive.
+
+```sh
+bsdtar -xf ../source.7z
+g++ -std=c++17 -O3 -march=westmere -ffp-contract=off -fno-math-errno d.cpp -o restore
+./restore d
+```
+
+Keep `-ffp-contract=off` and avoid fast math. The encoder and decoder
+update their models from the same bytes, and differences in floating-point
+rounding can change the arithmetic coding interval. The decoder runs in
+one thread, checks the input length and creates output files exclusively.
+
+## Challenge limits
+
+The [challenge rules](https://mattmahoney.net/dc/calgary.html) allow a
+C++ program with a single input file. They specify six hours on a Core
+i7 M620 with 4 GB of memory. The listed 567,847-byte result on December 20,
+2026 requires an improvement of at least 1,000 bytes. This package is
+3,294 bytes smaller.
+
+The complete x86-64 Linux test passed in **20 minutes 58 seconds** of
+decoder time with a peak of **2,989,273,088 bytes** for the container.
+This used GCC 12.4 and x86-64 translation on an Apple M4 Max. The exact
+runtime on the judge's Core i7 M620 remains unmeasured.
+
+The four networks use about 943 MB for their sparse embeddings and
+optimizer state. The history table takes 1,611 MB. The main allocations,
+including both of those tables, total about 2.97 GB. See
+[the experiment notes](EXPERIMENTS.md) for the memory and size tradeoffs.
 
 ## Measured sizes
 
 | Contents | Format | Bytes |
 | --- | --- | ---: |
-| Decoder source and coded input | 7z, PPMd and store | 564,966 |
-| Decoder source and coded input | ZPAQ, method 5 | 565,625 |
-| Decoder source and coded input | ZIP | 565,999 |
-| macOS self-extractor | ZPAQ, method 5 | 575,931 |
-| macOS self-extractor | 7z, LZMA2 | 576,335 |
-| macOS self-extractor | ZIP, level 9 | 578,385 |
-| macOS self-extractor | bzip2, level 9 | 583,912 |
-| macOS self-extractor | Unwrapped | 595,928 |
+| Decoder source and coded input | 7z, PPMd and store | 564,553 |
+| Decoder source and coded input | ZPAQ, method 5 | 565,434 |
+| Decoder source and coded input | ZIP | 565,617 |
+| macOS self-extractor | 7z, LZMA2 | 580,008 |
+| macOS self-extractor | ZPAQ, method 5 | 580,009 |
+| macOS self-extractor | ZIP, level 9 | 582,967 |
+| macOS self-extractor | bzip2, level 9 | 590,463 |
+| macOS self-extractor | Unwrapped | 595,784 |
 
-The 7z source package saves 5,204 bytes over `9b97db7`. See
-[the experiment notes](EXPERIMENTS.md) for per-file results. These sizes
-use Apple Clang 17.0.0 and 7-Zip 26.06. Compiler versions and packaging
-metadata can change the measured sizes.
-
-This is an Apple Silicon macOS result. It uses ARM NEON and Grand Central
-Dispatch, and exceeds the 4 GB memory budget of the Intel test machine in
-the [official challenge rules](https://mattmahoney.net/dc/calgary.html).
+The source package saves 413 bytes over the Apple Silicon entry at
+`6eb4ec5`. These sizes use Apple Clang 17.0.0 and 7-Zip 26.06. Compiler
+versions and packaging metadata can change the measured sizes.
 
 ## Build and verify
 
-Use Make, Clang with C++17 support, ZPAQ and `shasum`. The source
-package needs Python 3, `unzip`, `bsdtar` and the [7-Zip command-line
-tool](https://www.7-zip.org/download.html) `7zz`. The Makefile accepts
-`build/7zz`, an installed `7zz`, or `SEVENZIP=/absolute/path/to/7zz`.
-Fetch the input files once in a fresh clone. On an M4 Max, encoding took
-392 seconds with a peak resident set of 7.08 GiB. Allow several minutes
-for extraction as well. The commands below run the tests sequentially.
-With sufficient memory, `make -j2 test test-source` runs both extraction
-tests together. They finished in 458 seconds on the same Mac.
+To rebuild the challenge archive from the repository, use Make, a C++17
+compiler, Python 3, `unzip` and the [7-Zip command-line tool](https://www.7-zip.org/download.html)
+`7zz`. The Makefile accepts `build/7zz`, an installed `7zz`, or
+`SEVENZIP=/absolute/path/to/7zz`. Verification uses `bsdtar`, `cmp`
+and `shasum`. The native and multi-format tests also require ZPAQ.
 
 ```sh
 curl -fLO https://mattmahoney.net/dc/calgary.zip
 unzip -LL -n calgary.zip -d corpus
-make test-source
-make test
+make check-size
+make test-linux
 ```
 
-- `make` builds `build/calgary` without an external compressor.
-- `make test` packages the executable as `build/entry.zpaq`, checks the
-  previous 600,000-byte milestone, extracts it, compares the executable
-  with the build and runs it in an empty directory.
-- `make archives` also wraps the executable with ZIP, 7z via bsdtar and bzip2.
-- `make source` produces `build/source.7z`, `build/source.zip` and `build/source.zpaq`.
-  Each contains the standalone decoder `d.cpp` and its binary input `d`.
-  The Python script combines the model with `source_decoder.cpp`, removes
-  encoder-only branches and shortens identifiers.
-  The 7z package uses PPMd on the source and stores the stream verbatim.
-- `make test-source` enforces the strict 565,000-byte limit on `source.7z`,
-  checks that all three source packages contain identical files, compiles the
-  extracted C++ and runs it with `d` as its argument.
+- `make check-size` builds `build/source.7z` and enforces the strict
+  565,000-byte limit. The Python packager combines `source_decoder.cpp`
+  with the shared model, removes encoder-only branches and shortens
+  identifiers. 7z uses PPMd for the source and stores the stream verbatim.
+- `make test-linux` requires Docker with `linux/amd64` support and the
+  `gcc:12.4` image. It unpacks the archive into an empty directory, mounts
+  only that directory, disables networking and swap, and sets a 3,500 MiB
+  memory limit. It compiles the decoder and runs it with a six-hour timeout.
+- `make source` also produces `build/source.zip` and `build/source.zpaq`.
+  `make test-source` checks all three formats contain the same two files
+  and compiles and runs the source from the 7z on the host.
+- `make` builds the native self-extractor `build/calgary`. `make test`
+  checks the 600,000-byte milestone for `build/entry.zpaq`, extracts it,
+  compares the executable with the build and runs it in an empty directory.
+  `make archives` also wraps the executable with ZIP, 7z and bzip2.
 
-Both tests compare every output byte with the original and check the
-published SHA-256 of the concatenated files in alphabetical order.
-The decoder checks stream length and refuses to overwrite existing files.
-
-## Extract
-
-From the repository root, choose one package and use a fresh directory.
-The smallest entry requires one compilation step.
-
-```sh
-mkdir source-output
-cd source-output
-bsdtar -xf ../build/source.7z
-c++ -std=c++17 -O3 -ffp-contract=off d.cpp -o restore
-./restore d
-```
-
-The larger precompiled macOS executable takes no arguments.
-
-```sh
-mkdir output
-(cd output && zpaq x ../build/entry.zpaq && ./calgary)
-```
+All three extraction tests compare each file byte for byte with the
+original and check the published SHA-256 of the files concatenated in
+alphabetical order. On an Apple M4 Max the clean encode took 895 seconds.
+The native and source tests finished in 889 seconds running concurrently.
+The maximum resident set size was about 2.90 GB per process.
 
 ## Model
 
+The codec implements its own predictors, online training and arithmetic
+coding. External archivers package the finished executable or the decoder
+source and its coded input. The networks learn from recovered bytes. The
+source includes all constants, including 26 fitted letter widths.
+
 The Makefile's `pack_order` groups similar files together. Both passes
 use the same floating-point operations and inclusive 32-bit arithmetic
-coding interval. The decoder updates its predictors from recovered data
-in exactly the same order as the encoder.
+coding interval.
 
 - Up to 88 contexts track byte sequences, words, character classes,
   structural patterns and previous continuations. Each four-bit tree
@@ -103,17 +112,19 @@ in exactly the same order as the encoder.
   retains frequently used histories.
 - A byte trie predicts by partial matching with exclusion. A separate
   match model follows repeated strings.
-- Three 224-unit LSTMs train in parallel with different seeds and sets of
-  14 sparse context embeddings. Each model learns in windows of 16 bytes
+- Four 224-unit LSTMs use different seeds, hash mappings and sets of
+  14 sparse context embeddings. Each model trains in windows of 16 bytes
   and supplies conditional bit probabilities through a binary tree over
   256 output scores. The mixer receives the average log odds converted
   back to a probability. Only the LSTMs reset at the start of `obj1`.
-- Thirty-two logistic regressions combine these signals per bit. Updates
+- The embedding weights and squared gradients use 16-bit storage. The
+  network performs arithmetic in 32-bit floats. Eight independent sums
+  in each dot product let compilers vectorize while preserving a fixed
+  reduction order.
+- Thirty-two logistic regressions combine the signals per bit. Updates
   scale with feature energy and the recent squared error of each expert.
   The second layer adapts to bit prefixes, byte histories, character
-  classes and words. The LSTMs and mixers use ARM NEON fused multiply-add
-  instructions. Keep `-ffp-contract=off` on both passes to preserve the
-  remaining rounding.
+  classes and words.
 
 ### File-specific predictions
 
