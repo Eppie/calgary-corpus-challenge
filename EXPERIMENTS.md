@@ -5,7 +5,172 @@ A package includes everything needed for extraction on the tested platform,
 including either the executable or the C++ decoder. The target applies to
 the package.
 
-## Portable four-network entry
+## Scanned page in `pic`
+
+The 513,216 bytes represent a 1,728 × 2,376 monochrome fax. Each row
+has 216 bytes, most significant bit first. The left column contains
+several diagrams and the right column contains the densest paragraph.
+The first 13 files still emit exactly 537,796 bytes before the image.
+For consistency with the per-file table below, the four final arithmetic
+coder bytes are counted in the first file.
+
+### Font experiment
+
+I extracted four-connected ink components and kept shapes 4–25 pixels
+wide, 10–26 pixels high with more than 20 ink pixels. In the right
+paragraph (x > 823 and top row 643–1044), 475 such components gave 474
+distinct bitmaps. Across the page, 1,181 components gave 1,179 distinct
+bitmaps. Allowing shifts of up to two pixels on each axis, the median
+distance to the nearest other shape in the paragraph was ten pixels.
+
+I tested a separate glyph dictionary on a broader set of components
+(up to 26 × 28 pixels and at least 16 ink pixels). Greedy selection
+minimized the number of differing pixels with a cutoff of 30. I supplied
+a raster made from those glyphs as a predictor to the image coder, which
+still had to restore every pixel of the original scan. The comparison
+uses the 555,221-byte stream from the 1,400-candidate trial below.
+
+| Glyphs | Placements | Stream saving | Estimated dictionary, IDs and positions | Estimated net cost |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 962 | 1,723 | 2,507 | 784 |
+| 64 | 1,108 | 2,458 | 3,264 | 806 |
+| 128 | 1,205 | 3,334 | 4,430 | 1,096 |
+
+The estimates use adaptive counts for the dictionary pixels, symbol IDs
+and coordinate differences. They exclude the cost of decoding the font.
+Even aligning placements by the bottom of a glyph saved only 98 bytes
+of side information in the 32-glyph case.
+
+### Reusing decoded pixels
+
+The patch matcher searches a chain of earlier pixels with the same local
+edge pattern. It compares 19 pixels on each of 14 preceding rows and ten
+pixels to the left. The central area has extra weight. Each candidate
+votes for its observed bit with weight exp(−distance / 7). The mixer
+also sees the difference in distances to the closest zero and one.
+No list of matches travels in the stream.
+
+| Trial | Stream bytes |
+| --- | ---: |
+| Previous entry at `11480e2` | 556,337 |
+| Top down, 1,400 candidates | 555,563 |
+| Separate strip counts at x = 820 | 555,406 |
+| Separate counts, mixers and patch index | 555,455 |
+| Bottom up, shared counts | 555,339 |
+| Bottom up, separate strip counts | 555,221 |
+| Same, 4,000 candidates | 555,128 |
+| Same, 9,000 candidates | 555,084 |
+
+The 9,000-candidate version uses a quarter as many candidates in flat
+regions. It skips blank margins, precomputes the exponential weights,
+and replaces a longer set of hand-written contexts with six strip
+widths at twelve depths. It codes `pic` in 17,284 bytes. The compressed
+source grew by 71 bytes, so the complete 7z fell from 564,553 to
+563,371. A search with 18,000 candidates and an early cutoff would save
+another three bytes in the package at a cost of 13 extra seconds on
+the development Mac.
+
+### Learning from earlier parts of the page
+
+Four fully connected networks each have two hidden layers with 192
+clipped rectified units per layer. The inputs are 188 neighboring bits,
+a bias and 16 counts of black pixels. Two networks represent white as
+zero and two represent it as −1. For each selected pixel the mixer uses
+the average network logit and its probability. After that bit is known,
+each network trains on it and then on four examples picked from the
+decoded prefix, with replacement. Both ends generate the same sequence
+of examples. The archive contains no trained weights or replay data.
+
+The following tests all start from the same state after `geo`. The
+complete archive size includes the compressed decoder and 7z headers.
+The 128-unit four-network trial uses zero for white in all networks.
+The wider trials use both encodings.
+
+| Networks × hidden width | `pic` bytes | Stream | Complete 7z |
+| --- | ---: | ---: | ---: |
+| Patch matcher alone | 17,284 | 555,084 | 563,371 |
+| 4 × 128 | 16,226 | 554,026 | 562,727 |
+| 5 × 128 | 16,125 | 553,925 | 562,641 |
+| 4 × 160 | 16,131 | 553,931 | 562,646 |
+| 4 × 192 | 16,075 | 553,875 | 562,590 |
+
+To accelerate comparisons I cached the state at the start of `pic`
+and recorded candidate predictors' scores separately. An isolated
+neural log loss counts only pixels evaluated by that model. A mixed
+stream measurement includes the cost of coding the entire page. Some
+experiments used a more expensive estimate of each line's baseline
+from page coordinates. In one comparison this saved 47 bytes in the
+stream but added about 210 bytes of source. The smaller entry uses
+progressively shorter masks of the local edge pattern instead.
+
+In a repeat of the font test with the stronger predictors, 128 glyphs
+saved 2,694 bytes in the stream. Grouping glyphs by their bottom edge
+and modeling small coordinate changes separately brought the estimated
+side cost down to 4,175 bytes. This still lost 1,481 bytes before adding
+the font decoder.
+
+An additional test mixed cached predictions from a variety of different
+image networks, with a page-specific baseline feature. Four networks
+gave 15,946 bytes for the page, seven gave 15,843, fourteen gave 15,770,
+and twenty-two gave 15,784. These are stream comparisons only. They
+omit code for the different input windows, model sizes, training
+schedules and auxiliary predictions. The 14,794-byte figure from the
+forum post remains 1,281 bytes below the page in the complete entry.
+
+### Size accounting and verification
+
+The new entry contains 553,875 bytes of data, 8,589 bytes of decoder
+source compressed with PPMd, and 126 bytes of headers. Varying the
+first letter of the two-character identifiers fastest saved 27 bytes
+on the final build. Compared with `11480e2`, the page saved 2,462 bytes
+and the decoder grew by 499. The overall saving was 1,963 bytes.
+
+The new `Model` occupies 443,001,072 bytes on the Mac. Adding the other
+allocations in the previous memory table, adjusted for the new stream,
+gives 3,020,702,837 bytes before stack and runtime overhead. The patch
+index and replay buffer are fixed-size arrays. Each has room for all
+4,105,728 pixels plus the zero padding used by the patch search.
+
+The SHA-256 of the complete archive is
+`5cd968f4f375f4262072e2941536f594f6ff3fa739fe142a17dd90bff7f7754b`.
+
+## Follow-up measurements on `obj2`
+
+These trials are separate from the 562,590-byte archive. I started
+with the two object files alone, resetting the models for each trial.
+The byte counts below exclude the cost of `obj1` and the decoder.
+
+The program contains 470 nested or disjoint pairs of branches. The
+forward displacement plus the signed backward displacement is eight
+bytes for the 433 loops starting with 0x6d00 and ten for the 37 loops
+starting with 0x6e00. A stack recording the locations of opening
+instructions can reconstruct both displacements at the closing branch.
+The greatest observed nesting depth was seven.
+
+| Cumulative transform | Isolated `obj2` | Savings |
+| --- | ---: | ---: |
+| Current object model | 41,473 | 0 |
+| Paired loop markers | 40,470 | 1,003 |
+| Mark jumps past the next unconditional jump | 40,337 | 1,136 |
+| Reuse the previous destination for the same branch opcode | 40,223 | 1,250 |
+| Recognize function exits | 40,109 | 1,364 |
+| Recognize the next 0x526e instruction | 40,061 | 1,412 |
+| Also recognize jumps past a 0x4ead call | 40,057 | 1,416 |
+
+C++ round-trip tests for the last three variants reproduced all
+246,814 bytes of `obj2`. Their transformed inputs also matched the trial
+streams before entropy coding. The last rule saved four data bytes in
+isolation while adding about ten bytes of compressed source.
+
+A second pass used the original file order and cached text network
+predictions through `progl`. It reproduced the original cumulative
+537,800 bytes through `geo`. The final transform reduced `obj2` from
+41,296 to 39,860 bytes and also saved one byte on `geo`. It saved
+24 bytes over the preceding variant through `geo`, enough to cover the
+ten extra bytes of source. A complete package would need a fresh run
+of `pic` after the modified history and a verified extraction.
+
+## Portable four-network entry at `11480e2`
 
 The complete archive measures 564,553 bytes. Its two 7z blocks contain
 556,337 bytes of arithmetic-coded data and 8,090 bytes of PPMd-compressed

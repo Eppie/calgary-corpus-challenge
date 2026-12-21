@@ -475,6 +475,8 @@ struct Model {
 
     ~Model() { delete[] table; }
     Model() {
+        for (int i = 0; i < 512; i++)
+            affinity[i] = float(std::exp(-i / 7.));
         for (int i = 0; i < 256; ++i)
             logs[i] = std::log(i + .25);
         for (int i = 0; i <= 4096; ++i)
@@ -532,73 +534,148 @@ struct Model {
         index[key] = pos;
     }
 
-    // For pic, align the current bit with the middle of three bytes from
-    // each earlier row. The bit directly above is bit 8 of 'up'.
-    U pixel_contexts(Bucket **rows, const U *pixels, U prefix, int s) {
-        U west = (back(1) << (7 - s)) | (prefix - (128u >> s));
-        U up = pixels[1] >> s, up2 = pixels[2] >> s, up3 = pixels[3] >> s;
-        U near = (west & 7) | ((up >> 6 & 31) << 3);
-        U wide = (west & 31) | ((up >> 4 & 511) << 5);
-        U v[] = {west & 255,
-                 up >> 5 & 127,
-                 near,
-                 wide,
-                 near | ((up2 >> 6 & 31) << 8),
-                 wide | ((up2 >> 5 & 127) << 14),
-                 near | ((up2 >> 6 & 31) << 8) | ((up3 >> 6 & 31) << 13),
-                 (west & 15) | ((up >> 8 & 15) << 4) | ((up2 >> 8 & 15) << 8),
-                 (west & 15) | ((up >> 4 & 31) << 4) | ((up2 >> 4 & 31) << 9),
-                 (west & 1) | ((up >> 7 & 7) << 1) | ((up2 >> 7 & 7) << 4),
-                 (west & 255) | ((up & 65535) << 8),
-                 near | ((up >> 3 & 1023) << 8)};
-        for (U j = 0; j < 12; j++)
-            rows[j + 12] = &lookup(v[j] + (j + 801) * 0x9e3779b9u);
-
-        U col = (pos * 8 + 7 - s) % 1728;
-        U u4 = pixels[4] >> s, u5 = pixels[5] >> s;
-        U ctx[16] = {(west & 1) | ((up >> 8 & 1) << 1),
-                     (west & 3) | ((up >> 7 & 7) << 2),
-                     (west & 255) | ((up >> 5 & 127) << 8),
-                     (west & 7) | ((up >> 7 & 7) << 3) | ((up2 >> 7 & 7) << 6) |
-                         ((up3 >> 7 & 7) << 9) | ((u4 >> 7 & 7) << 12),
-                     near ^ ((up2 >> 7 & 7) << 8) ^ ((up3 >> 7 & 7) << 11) ^ ((u4 >> 7 & 7) << 14) ^
-                         ((u5 >> 7 & 7) << 17),
-                     wide ^ ((up2 >> 4 & 511) << 14) ^ ((up3 >> 4 & 511) << 23),
-                     near ^ ((up >> 2 & 4095) << 8) ^ ((up2 >> 2 & 4095) << 20),
-                     col * 256 + near,
-                     (col / 16) * 256 + near,
-                     (west & 15) | ((up >> 8 & 255) << 4) | ((up2 >> 8 & 255) << 12) |
-                         ((up3 >> 8 & 255) << 20),
-                     (west & 15) | ((up >> 1 & 255) << 4) | ((up2 >> 1 & 255) << 12) |
-                         ((up3 >> 1 & 255) << 20),
-                     near * 512 + __builtin_popcount(west & 255) * 32 +
-                         __builtin_popcount((up & 65535) | ((up2 & 65535) << 16)),
-                     (west & 31) | ((up >> 7 & 7) << 5) | ((up2 >> 7 & 7) << 8) |
-                         ((up3 >> 7 & 7) << 11)};
-        U vertical = 0, slant = 0, other = 0;
-        for (U i = 1; i <= 7; i++) {
-            U high = pixels[i] >> s;
-            vertical = (vertical << 3) + (high >> 7 & 7);
-            slant = (slant << 3) + (high >> (7 + i) & 7);
-            other = (other << 3) + (high >> (7 - i) & 7);
+    // One rolling window per fax pixel. The padding supplies zeros
+    // above the image. No prediction sees pixels from a later row.
+    float affinity[512];
+    U bits[4200000], link[4200000], head[65536], now = 50000;
+    // Train on each nonblank neighborhood, then replay earlier examples.
+    // The decoder can recover every input from the rolling pixel windows.
+    struct Fax {
+        static constexpr int H = 192, Np = 205;
+        using Vec = float[H];
+        Vec w[Np], v[H], c, h, o;
+        float a[Np], z;
+        // Odd seeds use -1 for white, even seeds use zero.
+        // The denser inputs use a smaller step size.
+        U initial, seed;
+        U random() { return seed = seed * 1664525 + 1013904223; }
+        Fax(U s) : initial(s), seed(s) {
+            for (auto &row : w)
+                for (float &x : row)
+                    x = noise();
+            for (auto &row : v)
+                for (float &x : row)
+                    x = noise() * 1.5f;
+            for (float &x : c)
+                x = noise();
         }
-        ctx[13] = vertical * 16 + (west & 15);
-        ctx[14] = slant * 16 + near;
-        ctx[15] = other * 16 + near;
-        for (int j = 0; j < 16; j++)
-            rows[24 + j] = &lookup(ctx[j] + (j + 901) * 0x9e3779b9u);
-        // Accumulate four widths of vertical strips over twelve rows.
-        U k = 0, m = 0, vv = 0, z = 0;
+        float noise() { return float(random() >> 8) * 1.1e-8f - .092f; }
+        // Inputs are eight pixels to the left, a bias, a 15 x 12
+        // rectangle in preceding rows, and 16 local ink counts.
+        float forward(const U *p) {
+            std::memset(h, 0, sizeof h);
+            for (int k = 0; k < Np; k++) {
+                float x;
+                if (k >= 189)
+                    x = __builtin_popcount(p[-(k - 189) * 1728 + (k == 189 ? -1 : 14)]) * .08f;
+                else {
+                    int d = k < 8    ? -1 - k
+                            : k == 8 ? 0
+                                     : -1728 * (1 + (k - 9) / 15) + 7 - (k - 9) % 15;
+                    x = (!d || (p[d] & 1)) ? 1.f : -(initial & 1 ? 1.f : 0.f);
+                }
+                a[k] = x;
+                if (x)
+                    for (int j = 0; j < H; j++)
+                        h[j] += x * w[k][j];
+            }
+            std::memset(o, 0, sizeof o);
+            for (int k = 0; k < H; k++) {
+                h[k] = std::clamp(h[k], 0.f, 5.f);
+                if (h[k])
+                    for (int j = 0; j < H; j++)
+                        o[j] += v[k][j] * h[k];
+            }
+            z = 0;
+            for (int j = 0; j < H; j++) {
+                o[j] = std::clamp(o[j], 0.f, 5.f);
+                z += o[j] * c[j];
+            }
+            return z;
+        }
+        void train(U b, float rate, Model &m) {
+            Vec g, d;
+            float delta = (b & 1) - m.squash(z);
+            for (int j = 0; j < H; j++) {
+                g[j] = o[j] > 0 && o[j] < 5 ? delta * c[j] : 0;
+                c[j] += rate * 2 * delta * o[j];
+            }
+            for (int k = 0; k < H; k++) {
+                // back reads each weight before applying its update.
+                float u = h[k] ? RNN::back<H>(v[k], v[k], rate * h[k], g) : 0;
+                d[k] = h[k] < 5 ? rate * u : 0;
+            }
+            for (int k = 0; k < Np; k++)
+                if (a[k])
+                    for (int j = 0; j < H; j++)
+                        w[k][j] += a[k] * d[j];
+        }
+    } fax[4] = {72, 99, 600, 643};
+    U pool[4200000], used = 0;
+    void patch(float *x, U near) {
+        U i = now;
+        U key = near + 256 * ((bits[i - 1] >> 3) & 7) + 2048 * (bits[i - 3456 + 2] & 31);
+        // Index matches by the nearby edge shape. Use a shorter chain
+        // in flat areas, and skip blank margins entirely.
+        U j = head[key];
+        link[i] = j;
+        head[key] = i;
+        bool flat = near == 0 || near == 255;
+        if (near == 0 && !(bits[i - 1] & 32767) && !(bits[i - 1728 + 8] & 65535) &&
+            !(bits[i - 3456 + 8] & 65535))
+            return;
+        pool[used++] = now;
+        float sum = 0;
+        for (auto &f : fax)
+            sum += f.forward(bits + now);
+        sum /= 4;
+        x[D - 8] = std::clamp(sum, -9.f, 9.f) * 6.f;
+        x[D - 7] = (squash(sum) - .5f) * 4;
+        float v[2] = {};
+        int best[2] = {999, 999};
+        for (int n = 0; j && n < (flat ? 2250 : 9000); n++, j = link[j]) {
+            // Hamming distance weights the central 9 x 4 pixels more
+            // heavily. The score never exceeds 20+15+266+108.
+            U dif = bits[i - 1] ^ bits[j - 1];
+            int score = __builtin_popcount(dif & 1023) * 2;
+            int local = __builtin_popcount(dif & 31);
+            for (int k = 1728; k <= 1728 * 14; k += 1728) {
+                U diff = bits[i - k + 9] ^ bits[j - k + 9];
+                score += __builtin_popcount(diff & 524287);
+                if (k <= 4 * 1728)
+                    local += __builtin_popcount((diff >> 5) & 511);
+            }
+            U b = bits[j] & 1;
+            score += 3 * local;
+            best[b] = std::min(score, best[b]);
+            v[b] += affinity[score];
+        }
+        // Give the mixer both the closest match for each bit and a
+        // vote from every candidate weighted by its similarity.
+        x[D - 16] = std::clamp(float(best[0] - best[1]) * .3f, -6.f, 6.f);
+        x[D - 15] = std::clamp(float(std::log((v[1] + 1.e-14) / (v[0] + 1.e-14))), -7.f, 7.f);
+        x[D - 6] =
+            std::clamp(float(best[0] - best[1]) / (1 + std::min(best[0], best[1])), -2.f, 2.f) * 3;
+    }
+    U pixel_contexts(Bucket **rows, const U *pixels, int s) {
+        U west = bits[now - 1], r = pixels[1] >> s;
+        U near = (west & 7) | ((r >> 6 & 31) << 3), wide = (west & 31) | ((r >> 4 & 511) << 5);
+        U group[] = {west & 255, r >> 5 & 127, (west & 1) | ((r >> 8 & 1) << 1),
+                     (west & 3) | ((r >> 7 & 7) << 2)};
+        for (int i = 0; i < 4; i++)
+            rows[12 + i] = &lookup(group[i] + (i + 801) * 0x9e3779b9u);
+        // Six strip widths at twelve depths. Use separate histories
+        // on either side of the page gutter at column 820.
+        U v[] = {west & 7, west & 15, west & 31, west & 3, near, wide};
         for (int i = 0; i < 12; i++) {
-            U a = pixels[i + 1] >> s;
-            k = k * 8 + ((a >> 7) & 7);
-            m = m * 32 + ((a >> 6) & 31);
-            z = z * 2 + ((a >> 8) & 1);
-            vv = vv * 128 + ((a >> 5) & 127);
-            U row[] = {k * 256 + near, m * 32 + (west & 31), z * 8192 + wide,
-                       vv * 16 + (west & 15)};
-            for (int j = 0; j < 4; j++)
-                rows[40 + i * 4 + j] = &lookup(row[j] + (i * 4 + j + 1071) * 0x9e3779b9u);
+            r = pixels[i + 1] >> s;
+            U a[] = {r >> 8 & 1,   r >> 7 & 7,   r >> 6 & 31,
+                     r >> 5 & 127, r >> 4 & 511, r >> 1 & 32767};
+            for (int j = 0; j < 6; j++) {
+                v[j] = (v[j] << (j * 2 + 1)) + a[j];
+                rows[16 + i * 6 + j] = &lookup(((now - 50000) % 1728 < 820) * 819357 + v[j] +
+                                               (i * 6 + j + 901) * 0x9e3779b9u);
+            }
         }
         return near;
     }
@@ -977,7 +1054,7 @@ struct Model {
                 rows[j] = &lookup(ctx[j] + (prefix * 53 + j) * 0x9e3779b9u);
             unsigned path = 1;
             for (int s = start; s > start - 4; --s) {
-                U near = pic ? pixel_contexts(rows, pixels, prefix, s) : 0;
+                U near = pic ? pixel_contexts(rows, pixels, s) : 0;
                 // Each context supplies log odds, a one-sided indicator,
                 // and two features from its learned count calibration.
                 float x[D] = {};
@@ -1021,6 +1098,8 @@ struct Model {
                     x[D - 16] = odds[int(4096 * rn + .5f)] * 2.f;
                     x[D - 15] = (rn - .5f) * 5;
                 }
+                if (pic)
+                    patch(x, near);
                 if (length) {
                     float sign = ((remap(buffer[match & mask]) >> s) & 1) ? 1.f : -1.f;
                     x[D - 4] = sign * logs[std::min(255u, length)];
@@ -1069,18 +1148,10 @@ struct Model {
                            138000 + ((order * 8 + s) * 32 + (a & 31)),
                            141000 + ((unsigned(s) * 256) + b),
                            144000 + (recent & 1023)};
+                // Share image mixers across progressively shorter edge prefixes.
                 if (pic) {
                     for (int j = 0; j < 16; j++)
-                        id[j] = 46000 + j * 256 +
-                                (j == 0   ? near
-                                 : j == 1 ? near & 31
-                                          : id[j] & 255);
-                    id[2] = 46700 + (near & 1) * 16 + (near >> 4);
-                    id[3] = 46900 + (near & 7) * 8 + ((near >> 4) & 7);
-                    id[4] = 47000 + (__builtin_popcount(near));
-                    id[5] = 47100 + ((pixels[1] >> (s + 5)) & 127);
-                    id[6] = 47300 + ((near & 1) * 2 + ((near >> 5) & 1));
-                    id[7] = 47600 + ((near & 7) * 16 + ((pixels[2] >> (s + 7)) & 15));
+                        id[j] = 45000 + 256 * j + (near & (255 >> (j % 8)));
                 }
                 if (binary) {
                     id[4] = 768 + (op & 4095);
@@ -1105,11 +1176,28 @@ struct Model {
                 float norm = 0;
                 for (int k = 0; k < D; k++)
                     norm += x[k] * x[k];
-                float scale = std::sqrt(800.f / (norm + 120.f));
+                float scale = std::sqrt((pic ? 200.f : 800.f) / (norm + 120.f));
                 float p = squash(sum);
                 unsigned p0 = std::clamp(int((1 - p) * 65536 + .5f), 1, 65535);
                 unsigned bit = coder.bit(p0, (input >> s) & 1);
 
+                if (pic) {
+                    bits[now] = bits[now - 1] * 2 + bit;
+                    // The current training target only becomes available
+                    // here. Replays are sampled from this prefix of the page.
+                    if (used && pool[used - 1] == now)
+                        for (auto &f : fax) {
+                            float lr =
+                                (f.initial & 1 ? .65f : 1.f) * 0.003f / (1 + used * .0000035f);
+                            f.train(bit, lr, *this);
+                            for (int k = 0; k < 4; k++) {
+                                U at = pool[(std::uint64_t(f.random()) * used) >> 32];
+                                f.forward(bits + at);
+                                f.train(bits[at], lr, *this);
+                            }
+                        }
+                    now++;
+                }
                 // Train both layers only after the real bit is known.
                 for (int j = 0; j < M; ++j) {
                     // Combine each expert's own error with the gradient
@@ -1315,9 +1403,14 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
             data += file.size;
             continue;
         }
+        // Visit the fax rows bottom-up while keeping the output in its
+        // original top-down orientation.
+        const bool image = model.pic;
         const bool seismic = std::strcmp(file.name, "geo") == 0;
         const bool object = std::strcmp(file.name, "obj2") == 0;
         for (unsigned offset = 0; offset < file.size;) {
+            if (image && offset % 216 == 0)
+                data += offset ? -432 : int(file.size) - 216;
             unsigned width = 1;
             U result;
             if (object) {
@@ -1372,6 +1465,8 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
             offset += width;
             data += width;
         }
+        if (image)
+            data += file.size - 216;
     }
     return true;
 }

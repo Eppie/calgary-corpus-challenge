@@ -30,7 +30,9 @@ def compact(source):
         if t[0].isalpha() and t not in keep
     )
     letters = string.ascii_letters
-    options = list(letters) + [a + b for a in letters for b in letters]
+    # Vary the first character fastest. Repeated suffixes let PPMd
+    # learn the punctuation that follows a group of related names.
+    options = list(letters) + [b + a for a in letters for b in letters]
     available = (t for t in options if t not in keep and t not in names)
     rename = {name: next(available) for name in names if len(name) >= 2}
     out = []

@@ -1,8 +1,11 @@
 # Calgary self-extractor
 
-The complete `build/source.7z` entry is **564,553 bytes**, 447 bytes under
-the 565,000-byte goal. It contains `d.cpp`, a C++17 decoder, and `d`, its
-only input. Together they reconstruct the 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html)
+The complete `build/source.7z` entry is **562,590 bytes**, down 1,963
+bytes from `11480e2`. The next goal, under 550,000 bytes, requires
+another 12,591 bytes of savings.
+
+The archive contains `d.cpp`, a C++17 decoder, and `d`, its only input.
+Together they reconstruct the 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html)
 files, totaling 3,141,622 bytes.
 
 ## Extract the challenge entry
@@ -27,35 +30,34 @@ one thread, checks the input length and creates output files exclusively.
 
 The [challenge rules](https://mattmahoney.net/dc/calgary.html) allow a
 C++ program with a single input file. They specify six hours on a Core
-i7 M620 with 4 GB of memory. The listed 567,847-byte result on December 20,
-2026 requires an improvement of at least 1,000 bytes. This package is
-3,294 bytes smaller.
+i7 M620 with 4 GB of memory. Compared with the 567,847-byte
+result reported on December 20, 2026, this package is 5,257 bytes smaller.
 
-The complete x86-64 Linux test passed in **20 minutes 58 seconds** of
-decoder time with a peak of **2,989,273,088 bytes** for the container.
-This used GCC 12.4 and x86-64 translation on an Apple M4 Max. The exact
-runtime on the judge's Core i7 M620 remains unmeasured.
+The x86-64 Linux decoder ran in **25 minutes 58 seconds** and used
+**2,934,280,192 bytes** of peak resident memory. The test used GCC 11.4
+on Ubuntu under WSL2 on a Ryzen 9 7950X. The process
+ran with a 3,500 MiB virtual memory limit and a six-hour timeout.
+Runtime on the judge's Core i7 M620 remains unmeasured.
 
-The four networks use about 943 MB for their sparse embeddings and
+The four LSTMs use about 943 MB for their sparse embeddings and
 optimizer state. The history table takes 1,611 MB. The main allocations,
-including both of those tables, total about 2.97 GB. See
+including both of those tables, total about 3.0 GB. See
 [the experiment notes](EXPERIMENTS.md) for the memory and size tradeoffs.
 
 ## Measured sizes
 
 | Contents | Format | Bytes |
 | --- | --- | ---: |
-| Decoder source and coded input | 7z, PPMd and store | 564,553 |
-| Decoder source and coded input | ZPAQ, method 5 | 565,434 |
-| Decoder source and coded input | ZIP | 565,617 |
-| macOS self-extractor | 7z, LZMA2 | 580,008 |
-| macOS self-extractor | ZPAQ, method 5 | 580,009 |
-| macOS self-extractor | ZIP, level 9 | 582,967 |
-| macOS self-extractor | bzip2, level 9 | 590,463 |
-| macOS self-extractor | Unwrapped | 595,784 |
+| Decoder source and coded input | 7z, PPMd and store | 562,590 |
+| Decoder source and coded input | ZPAQ, method 5 | 563,611 |
+| Decoder source and coded input | ZIP | 563,745 |
+| macOS self-extractor | 7z, LZMA2 | 580,328 |
+| macOS self-extractor | ZPAQ, method 5 | 580,396 |
+| macOS self-extractor | ZIP, level 9 | 584,267 |
+| macOS self-extractor | bzip2, level 9 | 593,157 |
+| macOS self-extractor | Unwrapped | 612,296 |
 
-The source package saves 413 bytes over the Apple Silicon entry at
-`6eb4ec5`. These sizes use Apple Clang 17.0.0 and 7-Zip 26.06. Compiler
+These sizes use Apple Clang 17.0.0 and 7-Zip 26.06. Compiler
 versions and packaging metadata can change the measured sizes.
 
 ## Build and verify
@@ -73,10 +75,11 @@ make check-size
 make test-linux
 ```
 
-- `make check-size` builds `build/source.7z` and enforces the strict
-  565,000-byte limit. The Python packager combines `source_decoder.cpp`
-  with the shared model, removes encoder-only branches and shortens
-  identifiers. 7z uses PPMd for the source and stores the stream verbatim.
+- `make check-size` builds `build/source.7z` and enforces the previous
+  565,000-byte milestone as a regression check. The Python packager combines
+  `source_decoder.cpp` with the shared model, removes encoder-only
+  branches and shortens identifiers. 7z uses PPMd for the source and
+  stores the stream verbatim.
 - `make test-linux` requires Docker with `linux/amd64` support and the
   `gcc:12.4` image. It unpacks the archive into an empty directory, mounts
   only that directory, disables networking and swap, and sets a 3,500 MiB
@@ -91,9 +94,9 @@ make test-linux
 
 All three extraction tests compare each file byte for byte with the
 original and check the published SHA-256 of the files concatenated in
-alphabetical order. On an Apple M4 Max the clean encode took 895 seconds.
-The native and source tests finished in 889 seconds running concurrently.
-The maximum resident set size was about 2.90 GB per process.
+alphabetical order. On an Apple M4 Max a full encode took 1,307 seconds.
+The native and source tests ran concurrently in 1,297 seconds.
+The maximum resident set size was about 2.94 GB per process.
 
 ## Model
 
@@ -140,6 +143,12 @@ coding interval.
 - The `geo` predictor uses recursive least squares and a heavy-tailed
   residual distribution over the original sample grid. Record headers
   go through the byte models.
-- The `pic` bit model looks left and along vertical and diagonal paths
-  and uses four widths of vertical strips over up to twelve preceding
-  216-byte rows. It skips the byte trie and the LSTMs.
+- The `pic` model visits the 216-byte fax rows from bottom to top. It
+  keeps separate histories on either side of the gutter at pixel 820.
+  Six strip widths capture up to twelve preceding rows. A second
+  predictor searches up to 9,000 similar patches in decoded pixels,
+  weighting their votes by distance. The decoder restores every pixel
+  in its original position. The byte trie and text LSTMs skip this file.
+  Four additional neural networks each use two hidden layers of 192
+  units. For each selected pixel they learn from the decoded bit and
+  four examples sampled with replacement from the page so far.
