@@ -1,20 +1,25 @@
 # Calgary self-extractor
 
-The challenge entry is **548,833 bytes** including the decoder. It restores
+The challenge entry is **548,985 bytes** including the decoder. It restores
 all 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html) files,
-3,141,622 bytes in total. The previous commit `7729a8c` took 559,835 bytes.
+3,141,622 bytes in total. The entry at `7729a8c` took 559,835 bytes.
+
+The five-network version at `fdec76c` takes 548,833 bytes. Using four
+networks added 152 bytes to the archive and reduced extraction time
+from 45m 52s to 23m 32s on the test machine. Peak resident memory
+fell by about 396 MiB.
 
 | Part of `build/source.7z` | Bytes |
 | --- | ---: |
-| Arithmetic-coded data `d`, stored verbatim | 539,457 |
-| C++17 decoder `d.cpp`, PPMd order 8 | 9,250 |
+| Arithmetic-coded data `d`, stored verbatim | 539,675 |
+| C++17 decoder `d.cpp`, PPMd order 8 | 9,184 |
 | 7z headers | 126 |
-| **Complete archive** | **548,833** |
+| **Complete archive** | **548,985** |
 
 Archive SHA-256 for the Linux build with p7zip 16.02 is
-`01c9f603ffe44fb6efa1a6d37751988a8e4f1df26916dd9887544afebe0900f8`.
-The uncompressed decoder is 22,927 bytes. The ZIP with the same two files
-takes 550,378 bytes.
+`b64a12ccdaa12ee198ed4610d95bea975c4da6eefd9b74d2466cb8f68dc06045`.
+The uncompressed decoder is 22,754 bytes. The ZIP with the same two files
+takes 550,513 bytes.
 
 ## Extract the entry
 
@@ -49,15 +54,15 @@ a C++ source program and its input in one 7z archive. The specified
 machine is a Core i7 M620 with 4 GB of memory and a six-hour time limit.
 
 Rebuilding from the original files reproduced the archive byte for
-byte. With two OpenMP threads on two physical cores, `make test-bounded`
-restored all 14 files in **45m 52s** and used **3,364 MiB** of peak
+byte. On two physical cores with four hardware threads, `make test-bounded`
+restored all 14 files in **23m 32s** and used **2,969 MiB** of peak
 resident memory. Every file matched its original, and the combined
 SHA-256 matched the published value. The timer excludes compilation.
 
 The Linux test used GCC 11.4 on a Ryzen 9 7950X under WSL2. The Westmere
 target restricts the instruction set. The actual time on a Core i7 M620
-remains unmeasured. The decoder's main allocations total about 3,431 MiB,
-including 1,024 MiB for the byte histories and 1,927.5 MiB for recurrent
+remains unmeasured. The decoder's main allocations total about 3,035 MiB,
+including 1,024 MiB for the byte histories and 1,542 MiB for recurrent
 embeddings and their optimizer state.
 
 ## Rebuild from the original corpus
@@ -86,7 +91,7 @@ the extra flags. Make does not track changes to compiler flags.
   runs it under a 3,500 MiB address space cap and a six-hour timeout,
   and reports time and peak resident memory using GNU time.
 - `make test-source` runs a host build of the same decoder with no
-  resource limits. Use `DECODE_FLAGS=-fopenmp` with GCC for two threads.
+  resource limits. Use `DECODE_FLAGS=-fopenmp` with GCC to enable parallelism.
 - `make test-linux` runs the check in a Linux x86-64 Docker container
   with a 3,500 MiB memory limit, swap disabled and networking off.
   The default image is `gcc:12.4`. Only the entry directory is mounted.
@@ -122,16 +127,16 @@ book1 book2 paper1 paper2 news bib trans progc progp progl obj1 obj2 geo pic
   holds 15 prefixes per four-bit tree. Each prefix records two counts
   and the last three bits. A match predictor follows repeated strings.
   A byte trie interpolates predictions from suffixes up to order ten.
-- Five 512-unit LSTMs each use 14 sparse inputs and a different mapping
+- Four 512-unit LSTMs each use 14 sparse inputs and a different mapping
   from contexts to embeddings. A coupled gate divides each cell update
   between the previous state and the new candidate. Training uses
   32-byte windows. At the start of `obj1` the LSTMs reset, while the
   context histories survive. The archive contains no trained network weights.
 - Embeddings and their squared gradients use 16-bit storage. Arithmetic
-  uses 32-bit floats. The matrix updates accumulate gradients four rows
-  and eight columns at a time, visiting saved frames in reverse order.
-  Independent predictors run in parallel and their log odds are combined
-  in a fixed order.
+  uses 32-bit floats. The matrix updates accumulate gradients one row
+  at a time, visiting saved frames in reverse order. With OpenMP, four
+  threads train the byte predictors and two train the image predictors.
+  Their log odds are combined in a fixed order.
 - For each bit, 32 logistic regressions combine the input features.
   Another layer weights their predictions by recent context. Four
   calibration tables correct the final log odds.
@@ -150,7 +155,7 @@ book1 book2 paper1 paper2 news bib trans progc progp progl obj1 obj2 geo pic
 - In `obj2`, function offsets are recovered by counting entry instructions.
   Unused word ranges stand in for common operands, branch targets,
   paired loops and references to constants. Three LSTMs use instruction
-  contexts in the code section and two retain fixed byte strides.
+  contexts in the code section and one retains fixed byte strides.
 - Five recursive least-squares predictors model the floating-point
   samples in `geo`. They adapt to signal strength and downweight
   outliers. Their mixture weights depend on the probability assigned

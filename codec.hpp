@@ -96,7 +96,7 @@ struct Ppm {
         unsigned char value, count;
     };
     static constexpr int depth = 10;
-    // The transformed corpus visits fewer than eight million nodes.
+    // Fixed capacity for the transformed Calgary corpus.
     static constexpr U capacity = 8100000;
     Node nodes[capacity];
     U active[depth + 1], available = 0;
@@ -328,32 +328,27 @@ struct RNN {
     // matrices. Embeddings instead update only the rows that were used.
     template <int Size> struct Mat {
         float w[Size], m[Size], v[Size];
-        // Recompute each block of matrix gradients from the saved
-        // frames, in reverse chronological order. Apply it immediately
-        // so no full gradient matrix has to cross the cache on each step.
+        // Accumulate one row in reverse time order, then apply it.
+        // No full gradient matrix has to cross the cache on each step.
         void step(const Frame *f) {
-            constexpr int R = 4, B = 8, size = Size, S = size / H;
-            static_assert(S % B == 0 && H % R == 0);
-            for (int y = 0; y < H; y += R)
-                for (int x = 0; x < S; x += B) {
-                    alignas(64) float buf[R][B] = {};
-                    for (int n = T; n > 0; --n) {
-                        auto e = (S == K ? f[n].x : f[n].err) + x;
-                        auto h = f[n - (S == K)].h + y;
-                        for (int r = 0; r < R; r++)
-                            for (int j = 0; j < B; j++)
-                                buf[r][j] += h[r] * e[j];
-                    }
-                    for (int r = 0; r < R; r++)
-                        for (int j = 0; j < B; j++) {
-                            int i = (y + r) * S + x + j;
-                            float a = std::clamp(buf[r][j], -5.f, 5.f);
-                            m[i] += .5f * (a - m[i]);
-                            v[i] += .00025f * (a * a - v[i]);
-                            w[i] += (size == H * K ? .001f : .00175f) * (m[i] + .5f * (a - m[i])) /
-                                    std::sqrt(v[i] + .00001f);
-                        }
+            constexpr int S = Size / H;
+            for (int y = 0; y < H; y++) {
+                alignas(64) float g[S] = {};
+                for (int n = T; n > 0; --n) {
+                    const float *e = S == K ? f[n].x : f[n].err;
+                    float h = f[n - (S == K)].h[y];
+                    for (int j = 0; j < S; j++)
+                        g[j] += h * e[j];
                 }
+                for (int j = 0; j < S; j++) {
+                    int i = y * S + j;
+                    float a = std::clamp(g[j], -5.f, 5.f);
+                    m[i] += .5f * (a - m[i]);
+                    v[i] += .00025f * (a * a - v[i]);
+                    w[i] += (S == K ? .001f : .00175f) * (m[i] + .5f * (a - m[i])) /
+                            std::sqrt(v[i] + .00001f);
+                }
+            }
         }
     };
     static constexpr int W = 256;
@@ -420,7 +415,6 @@ struct RNN {
         Frame &b = f[++t];
         constexpr U order[][Q] = {{1, 14, 15, 16, 17, 24, 25, 28, 40, 41, 42, 43, 44, 45},
                                   {1, 2, 3, 4, 14, 5, 15, 6, 16, 24, 25, 26, 27, 28},
-                                  {1, 14, 15, 16, 17, 24, 25, 26, 27, 28, 47, 51, 53, 60},
                                   {1, 2, 3, 14, 15, 16, 19, 24, 25, 30, 41, 42, 43, 47},
                                   {1, 2, 14, 15, 16, 17, 25, 26, 28, 40, 41, 42, 59, 60}};
         for (int i = 0; i < Q; i++) {
@@ -489,8 +483,8 @@ struct RNN {
 };
 
 struct Model {
-    static constexpr U networks = 5;
-    RNN net[networks] = {1962, 3188, 8092, 8705, 5748};
+    static constexpr U networks = 4;
+    RNN net[networks] = {1962, 3188, 8705, 5748};
     U target = 0;
     Ppm ppm;
     static constexpr U slots = 1u << 22;
@@ -1043,8 +1037,8 @@ struct Model {
             for (int i = 0; i < 42; i++)
                 ctx[14 + i] = tmp[i] * 257 + key;
         }
-        // Mix two sets of inputs in the object files. Some networks use
-        // the stride features and the rest share instruction features with the bit mixer.
+        // One LSTM uses the stride features. The other three share
+        // the instruction features with the bit mixer.
         if (!pic) {
             // Update with the previous byte, then combine the predictions
             // in a fixed order. The networks have independent state.
@@ -1055,7 +1049,7 @@ struct Model {
                 auto &model = net[k];
                 if (model.t)
                     model.update(target);
-                model.forward(binary && !(25 >> k & 1) ? alternate : ctx, k);
+                model.forward(binary && !(13 >> k & 1) ? alternate : ctx, k);
             }
         }
         // Structured text features include the header field, first bytes,
@@ -1704,7 +1698,6 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
             unsigned width = 1;
             U result;
             if (object) {
-
                 if (offset == 26594) {
                     for (; offset < 29474; offset += 8, data += 8)
                         tag[offset] = model.process(coder, tag[offset]);

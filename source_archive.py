@@ -111,12 +111,10 @@ def specialize(source):
     source = re.sub(r'constexpr U corpus_size\(\) \{.*?\n\}', 'constexpr U fileBytes = 3141622;',
                     source, flags=re.S)
     source = source.replace('corpus_size()', 'fileBytes')
-    # At most two worker threads for the challenge machine. The implicit
-    # barrier precedes the fixed-order sum of the new predictions.
-    source = source.replace('#ifdef _OPENMP\n#pragma omp parallel for num_threads(networks)\n#endif',
-                            '#pragma omp parallel for num_threads(2)')
-    source = source.replace("#ifdef _OPENMP\n#pragma omp parallel for num_threads(2)\n#endif",
-                            "#pragma omp parallel for num_threads(2)")
+    # A constant in the directive keeps it independent of renaming.
+    # Train four byte predictors in parallel and use two threads for images.
+    source = re.sub(r'#ifdef _OPENMP\n(#pragma omp [^\n]+)\n#endif', r'\1', source)
+    source = source.replace('num_threads(networks)', 'num_threads(4)')
     return source
 
 
@@ -134,7 +132,9 @@ def spelling(s, zero='0'):
     s = re.sub(r'\b0\.(?=\d)', '.', s)
     s = s.replace('return false;', 'return 0;').replace('return true;', 'return 1;')
     s = s.replace('=false;', '=0;').replace('=true;', '=1;')
-    return s.replace('return 0;', f'return{zero};' if zero == '{}' else 'return 0;')
+    if zero == '{}':
+        s = s.replace('return 0;', 'return{};')
+    return s
 
 
 def write_entry(path):
