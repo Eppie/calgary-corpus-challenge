@@ -5,6 +5,416 @@ A package includes everything needed for extraction on the tested platform,
 including either the executable or the C++ decoder. The target applies to
 the package.
 
+## Crossing 550,000 bytes
+
+These figures include a C++ decoder, one stored data stream and all 7z
+headers. Each row is a measured package. Decoder and container costs vary
+with the implementation, identifier choices and PPMd order. The data
+column isolates changes to the predictions and transforms.
+
+| Configuration | Data | Decoder and headers | Complete 7z |
+| --- | ---: | ---: | ---: |
+| Previous commit `7729a8c` | 550,058 | 9,777 | 559,835 |
+| Six 416-unit LSTMs, mixed object contexts and recalibrated predictors | 540,608 | 9,755 | 550,363 |
+| Interpolate the byte trie across suffixes | 540,411 | 9,749 | 550,160 |
+| Combine the two kinds of `book1` line break | 540,237 | 9,709 | 549,946 |
+| Eight image networks, column-aware mixers and two decoder threads | 540,134 | 9,776 | 549,910 |
+| Five 512-unit LSTMs and 2 × 16 matrix updates | 539,556 | 9,966 | 549,522 |
+| Six image networks with revised pixel values and 4 × 8 updates | 539,457 | 9,894 | 549,351 |
+| Four 512-unit LSTMs and one matrix row per update | 539,675 | 9,794 | 549,469 |
+| Five 512-unit LSTMs, names reused across separate scopes | 539,457 | 9,376 | **548,833** |
+| Four 512-unit LSTMs, names reused across separate scopes | 539,675 | 9,310 | **548,985** |
+
+The first two changes to cross the line saved 197 and 174 data bytes
+respectively. The byte trie used to exclude symbols already predicted by
+a longer suffix. It now adds contributions from all matching orders,
+discounting observed counts and passing residual probability down the
+trie. The line model gets one opportunity per space to predict a normal
+break or a break in the following word. For a break in `book1`, a small
+tree conditioned on word length encodes the offset. Offset zero gives a
+newline in place of the space. Other offsets insert a plus and newline.
+
+The move from six 416-unit networks to five 512-unit networks saved
+662 bytes on the ten text files. It gave back 77 on the objects,
+four on `geo` and three on `pic`, a net saving of 578. With the larger
+networks, using instruction contexts in every network cost 195 data
+bytes compared with retaining fixed-stride contexts in two of them.
+
+### Image trials
+
+Starting every image trial from the same 523,476-byte prefix kept the
+other thirteen files and the arithmetic coder state fixed. The first
+trial reproduced the original 539,556-byte stream exactly. The current
+pixel is learned once, followed by four draws with replacement from the
+examples seen so far. The networks have two 192-unit hidden layers.
+
+| Neural input for a white pixel | Networks | Separate columns in mixer | `pic` |
+| --- | ---: | --- | ---: |
+| 0 or −1, depending on seed | 8 | Yes | 16,080 |
+| −0.5 | 4 | Yes | 16,028 |
+| −0.5 | 6 | Yes | 15,981 |
+| −0.5 | 8 | Yes | 15,958 |
+| −0.5 | 6 | No | 16,009 |
+
+The revised inputs also use the same learning rate for all seeds.
+Moving from six to eight networks saved another 23 bytes at the cost of
+two more sets of forward passes, updates and replay for 845,609 pixels.
+
+For a second test we kept four LSTMs for text, then started a fifth
+at `obj1`, where the networks reset. The first thirteen files took
+523,602 bytes. Adding the fifth network back saved 91 bytes across the
+two objects and `geo` relative to the four-network model. A first
+implementation skipped the third of five loop iterations for text.
+OpenMP assigned two active networks to one thread and none to another.
+Iterating over just the four active networks fixed that imbalance.
+
+The wider image networks also changed replay sampling. Two draws came
+from the latest 32,768 eligible examples and two from the whole history.
+The cost difference includes both changes. The last column includes
+the decoder and headers before the identifier search.
+
+| Image model on this second prefix | `pic` | Data | Complete 7z before name tuning |
+| --- | ---: | ---: | ---: |
+| 4 × 192 units, uniform replay | 16,028 | 539,630 | 550,007 |
+| 6 × 192 units, uniform replay | 15,980 | 539,582 | 549,965 |
+| 4 × 256 units, mixed replay | 15,915 | 539,517 | 549,910 |
+| 6 × 256 units, mixed replay | 15,870 | 539,472 | 549,869 |
+
+### Decoder size and speed
+
+The 539,457-byte stream initially gave a 549,881-byte archive. Searching
+for shorter PPMd encodings of identifier names and equivalent numeric
+spellings saved another 530 bytes. The search checked the stripped GCC
+builds for equivalence. The repository stores the winning identifier
+table so that rebuilding requires no search.
+
+For the four-network version, the same procedure brought the package
+from 550,017 to 549,469 bytes. The extra 218 data bytes relative to five
+networks are partly offset by the 100-byte reduction in decoder size.
+
+We then used Clang's syntax tree to identify local variables and fields
+that could share a short name. We tried renaming them one at a time,
+then in groups, measuring the compressed C++ each time. The first
+attempt missed a collision with a static array. The search now accounts
+for static declarations in the same scope. We only kept a set of names
+after GCC produced the same executable byte for byte.
+
+| Search stage | Five networks | Four networks |
+| --- | ---: | ---: |
+| Original identifier search | 549,351 | 549,469 |
+| Individual names, respecting scope | 548,985 | 549,115 |
+| Joint changes to related names | 548,861 | 549,018 |
+| Repeat joint changes with a different seed | 548,834 | 548,985 |
+| Final package, selected PPMd order | **548,833** | **548,985** |
+
+Both final packages use PPMd order 8 and 126 bytes of headers. The
+five-network decoder went from 22,927 source bytes to 9,250 compressed
+bytes. Four networks took 22,754 and 9,184 bytes respectively. Each
+version retains its original arithmetic-coded input. The decoder for
+five networks also gained explicit braces around the image training
+loop, which cleared a compiler warning in serial builds.
+
+Defining macros for common integer literals added between 7 and 15
+bytes in a separate trial. Changing the source compressor's memory
+from 512 KiB to 16 MiB made no difference to a 9,268-byte compressed
+decoder. Reducing it to 256 KiB raised that cost to 9,850 bytes.
+
+### Rebuilding from the corpus
+
+The tuning runs reused saved predictions so that each candidate did
+not need another full training run. For each finalist we then ran the
+C++ encoder from the 14 original files with no prediction cache. The
+fresh stream, generated C++ decoder, ZIP and complete 7z all matched
+their intended versions byte for byte.
+
+| Networks | Encode time | Coded bytes | C++ bytes | Complete 7z |
+| --- | ---: | ---: | ---: | ---: |
+| Five | 2h 35m 49s | 539,457 | 22,927 | 548,833 |
+| Four | 2h 09m 45s | 539,675 | 22,754 | 548,985 |
+
+The encoders used GCC 11.4 with `-march=native -fopenmp` on Linux.
+Each compiled encoder matched the binary used for its fresh run.
+These times include contention with the other experiments. The
+challenge time limit applies to extraction.
+
+### Timed restores
+
+These tests used a Ryzen 9 7950X under WSL2 with GCC 11.4 targeting
+Westmere. Each run started in its own empty directory, extracted the
+two archive members, compiled the decoder and passed it `d` as its only
+input. A six-hour timeout and a 3,500 MiB address space limit applied
+to the decoder. All 14 files matched byte for byte. Their concatenation
+in alphabetical order also matched the published SHA-256.
+
+The first tests ran alongside other experiments. Times exclude
+compilation. Peak memory is the maximum resident set reported by GNU
+time, converted from KiB to MiB.
+
+| Archive | Byte networks | Threads for byte prediction | Elapsed | Peak MiB |
+| ---: | --- | ---: | ---: | ---: |
+| 551,969 | 4 × 416 | 1 | 2h 31m 43s | 2,693.8 |
+| 549,946 | 6 × 416 | 1 | 3h 11m 42s | 3,355.7 |
+| 549,910 | 6 × 416 | 2 | 2h 47m 33s | 3,358.8 |
+| 549,351 | 5 × 512 | 2 | 2h 43m 28s | 3,363.9 |
+| 549,469 | 4 × 512 | 4 | 1h 52m 20s | 2,967.9 |
+
+The final name changes preserved both the executable bytes and the
+input for each 512-unit version. Serial builds with Linux Clang 20
+and GCC 11 also matched their respective earlier builds before and
+after renaming. A serial Clang check on the four-network encoder
+matched the first 4,825 coded bytes. The full timed runs used GCC.
+
+We extracted the two final packages again, one after the other,
+on the same pair of cores. The four-network decoder used both hardware
+threads on each core for the byte models. The five-network decoder used
+one thread on each core. Both used two threads for image training.
+
+| Final archive | Byte networks | Elapsed | Peak MiB |
+| ---: | --- | ---: | ---: |
+| 548,833 | 5 × 512 | 45m 52s | 3,364.25 |
+| 548,985 | 4 × 512 | 23m 32s | 2,968.57 |
+
+These tests ran after the large training jobs ended. Two older restores
+still overlapped the four-network measurement. The earlier timing for
+the same four-network decoder was 4.8 times as long under load. Targeting
+Westmere controls the instruction set. Run time on the judge's Core i7
+M620 remains unknown.
+
+### Matrix update throughput
+
+Accumulating each matrix gradient in small blocks removes the full-size
+gradient buffers. Each block retains the original reverse time order
+and is applied after all its contributing frames. On two Ryzen cores
+with GCC targeting Westmere, an 8,192-byte `book1` prefix gave the same
+3,016 coded bytes across all three implementations. Measuring from input
+byte 1,024, then repeating in reverse test order, gave the following rates.
+
+| Gradient update | Input bytes per second |
+| --- | ---: |
+| Full gradient buffers | 308.6 |
+| 2 rows × 16 columns | 372.4 |
+| 4 rows × 8 columns | 388.9 |
+
+These are short, paired throughput tests on the development machine.
+The full restore includes image matching and replay, which the prefix
+test never reaches.
+
+### Reducing the work per byte
+
+We compared subsets of the 512-unit networks on the recorded conditional
+probabilities. Removing the third network changed the neural-only estimate
+by 1.3 bytes on the ten text files and 287.4 bytes on the binary inputs.
+That estimate misses how the bit mixer adapts. After running the actual
+mixer, removing that network added 126 bytes on the ten text files and
+92 bytes on the rest of the corpus. It freed about 396 MiB.
+
+In a separate four-network trial, increasing the history table from
+33,554,432 to 45,800,000 buckets and replacing the last stride predictor
+with instruction contexts cost 243 data bytes. That trial changed two
+things at once, so it cannot isolate the effect of table size.
+
+Another test reused the same four 512-unit predictors across two
+versions of the surrounding codec. Changes to the transforms, mixer
+and calibration reduced the stream from 541,318 to 540,759 bytes.
+Before tuning source names, the complete archives took 551,704 and
+551,210 bytes. The better of those streams still cost 1,084 bytes more
+than the final four-network stream.
+
+We tested the thread count on the same two cores as reported by WSL2,
+using both hardware threads per core for the four-thread runs. Tests
+used 6,144 bytes of `book1`, excluding the first 512 from timing. Each
+run matched the coded prefix for its model. Repeating the configurations
+in reverse order gave the following combined rates.
+
+| Active networks | Threads | Update | Input bytes per second |
+| ---: | ---: | --- | ---: |
+| 5 | 2 | 4 × 8 | 305.3 |
+| 4 | 2 | 4 × 8 | 427.3 |
+| 4 | 4 | 4 × 8 | 682.0 |
+
+A second paired test compared 4 × 8 updates with accumulating one
+complete matrix row at a time. The latter raised throughput from 644.4
+to 706.6 bytes per second. Both variants visit time steps in reverse
+order. Processing all columns of a row made the inner loops simpler.
+Unrolling the forward product by hand was counterproductive in a
+separate five-network run, dropping throughput from 302.5 to 242.6.
+
+### Compiler settings and concurrent work
+
+For the four-network package, we added a timer and an early exit to
+the extracted decoder. Each run checked 12,288 bytes against the
+normalized beginning of `book1` and excluded the first 1,024 bytes
+from timing. GCC 11.4 used `-O3 -ffp-contract=off -fno-math-errno`
+and `-fopenmp` with the target flags below. Both passes used the same four
+logical CPUs on two cores. The second pass reversed the test order.
+
+| Target flags | Busier machine, bytes/s | Lighter load, bytes/s |
+| --- | ---: | ---: |
+| `-march=westmere` | 245.5 | 560.2 |
+| Also `-funroll-loops` | 243.0 | |
+| Also `-fprefetch-loop-arrays` | 243.3 | |
+| Also `-mtune=generic` | 243.9 | 531.3 |
+| Also `-fvect-cost-model=unlimited` | 239.6 | |
+| `-march=native` | 225.1 | 444.1 |
+
+The machine was also rebuilding and extracting complete archives.
+Reducing the number of additional training jobs from seven to one
+more than doubled the baseline rate. One earlier restore finished
+near the end of the first batch. With four training jobs the baseline reached
+351.7 bytes/s. These results describe this workload on the Ryzen.
+They cannot predict the speed of a dedicated Core i7 M620.
+
+### Per-file comparison
+
+The middle column pair measures data emitted between file boundaries
+for the two 512-unit builds. The final four arithmetic-coder bytes
+are charged to `pic`. The comparison column transcribes the 553,433-byte
+entry reported by iczelia in the encode.su discussion supplied with
+the project. Different orders and shared predictor state affect the
+attribution to individual files. The two books together cost 21 fewer
+bytes in our five-network stream and 68 more in the four-network stream.
+
+| File | Five networks | Four networks | encode.su |
+| --- | ---: | ---: | ---: |
+| `book1` | 179,776 | 179,835 | 175,510 |
+| `book2` | 109,448 | 109,478 | 113,735 |
+| `paper1` | 9,604 | 9,611 | 9,399 |
+| `paper2` | 15,407 | 15,408 | 16,343 |
+| `news` | 77,386 | 77,406 | 76,924 |
+| `bib` | 16,994 | 16,997 | 17,691 |
+| `trans` | 9,301 | 9,305 | 9,459 |
+| `progc` | 7,658 | 7,657 | 7,701 |
+| `progp` | 6,408 | 6,413 | 6,291 |
+| `progl` | 9,107 | 9,105 | 8,876 |
+| `obj1` | 7,166 | 7,182 | 7,492 |
+| `obj2` | 37,615 | 37,687 | 36,944 |
+| `geo` | 37,606 | 37,609 | 37,592 |
+| `pic` | 15,981 | 15,982 | 14,794 |
+| **Data** | **539,457** | **539,675** | **538,751** |
+
+With six 512-unit networks, the two-way history table had to shrink to
+20,600,000 buckets. The resulting stream was 539,661 bytes. The sixth
+network and table reduction together cost 204 bytes against five and
+saved only 14 bytes against four.
+
+### Shipping a compiled executable
+
+For the four-network stream, the Linux x86-64 executable built with GCC
+11.4 took 600,280 bytes. The compressed versions all unpacked to that
+same executable. The source entry stores the arithmetic-coded data
+unchanged and compresses only the C++.
+
+| Native Linux executable wrapper | Bytes |
+| --- | ---: |
+| 7z, level 9 | 568,548 |
+| ZIP, level 9 | 571,730 |
+| bzip2, level 9 | 581,702 |
+
+## Reducing the recurrent model cost after `7729a8c`
+
+The 559,835-byte version used independent input and forget gates. With a
+coupled gate, one number chooses the fraction of the old cell to retain.
+The remaining fraction goes to the new candidate. That removes one of
+four blocks from the input embeddings, recurrent weights and derivatives.
+The smaller matrices let us test wider models within the memory budget.
+
+The table records actual encoder outputs before tuning the compressed
+source. Each row includes the decoder and headers in the last column.
+These trials used PPMd order 8 for the C++ and stored the coded data
+verbatim. A completed encode alone does not establish decoder compatibility.
+
+| Units per network | Update window | Optimization change | Data | Complete 7z |
+| ---: | ---: | --- | ---: | ---: |
+| 224 | 16 | Coupled gates, forget bias 1 | 548,114 | 558,187 |
+| 288 | 32 | Coupled gates, forget bias 0 | 546,759 | 556,833 |
+| 352 | 32 | Coupled gates, forget bias 1 | 546,021 | 556,093 |
+| 288 | 32 | More weight on the latest gradient | 545,466 | 555,543 |
+| 320 | 32 | Also slow down the second moment | 544,281 | 554,355 |
+
+The last two rows use zero forget bias. For each clipped gradient `g`,
+the optimizer moves the first moment halfway toward `g`, then uses the
+average of that updated moment and `g` for the step. The current window
+therefore supplies three quarters of the numerator. In the last row,
+the squared gradient gets a weight of 0.0002 in the second moment
+instead of 0.001. Each network still sees only already decoded training
+targets. The archive carries no training examples or learned weights.
+
+### Screening training schedules on `book1`
+
+We measured 69 schedules and a 320-unit reference on the first 245,760
+normalized bytes. For each bit we recorded the change in the network's
+log odds. Adding 15% or 20% of that change to the recorded mixer log odds
+gave two estimates of the change in coding cost. The score below averages
+the two estimates. Positive numbers mean fewer bytes. The mixer weights
+stay fixed in this calculation, so these figures only guide selection.
+
+We repeated 13 schedules on all 767,389 normalized bytes. The candidate
+networks grew from 416 units to 448, so both width and sample length
+changed. Only seven of the ten positive short scores stayed positive.
+
+| Matrix rates, recurrent and output | Weight on squared gradient | Other change | Short score | Full score |
+| --- | --- | --- | ---: | ---: |
+| 0.00125, 0.002 | max(0.0003, 0.3 / (window + 500)) | | 11.61 | 108.03 |
+| 0.0015, 0.0025 | 0.001 | | 28.72 | 105.19 |
+| 0.0006, 0.0012 | 0.0003 | | −5.99 | −23.14 |
+| 0.00125, 0.002 | 0.0003 | Context embedding rate 0.095 | 23.70 | −1,009.08 |
+
+Here `window` counts completed updates of 32 bytes each. The third row
+had the largest gain in the isolated neural predictor, 1,180.39 bytes
+on the full book. The negative mixer score illustrates why an isolated
+gain need not carry through to the archive.
+
+We also screened 120 sets of network inputs. The short test used
+224 hidden units and 245,760 input bytes. Eleven configurations advanced
+to 320 units and 767,389 bytes. Each column below subtracts its own
+14-input control using the same estimated mixer score as above.
+
+| Extra input | Short gain | Long gain |
+| --- | ---: | ---: |
+| Previous word and latest byte | 19.74 | −38.39 |
+| Current word prefix and latest byte | 7.63 | 94.39 |
+| Current word prefix and two earlier character classes | 2.72 | 97.57 |
+
+The best addition on the short test hurt on the longer one. The shipping
+networks retain their 14 inputs each. The values above do not establish
+that adding a fifteenth would help the full ensemble.
+
+### Does grouping text help?
+
+With four 320-unit networks, we moved the `book1` settings along with
+the file and left the last ten files in the same order. The first
+column below uses `book1 book2 paper1 paper2`. The second uses
+`book2 paper2 paper1 book1`. These are measured stream bytes.
+
+| File | `book1` first | `book2` first | Change |
+| --- | ---: | ---: | ---: |
+| `book1` | 180,323 | 175,714 | −4,609 |
+| `book2` | 110,307 | 114,550 | +4,243 |
+| `paper1` | 9,718 | 9,491 | −227 |
+| `paper2` | 15,552 | 16,407 | +855 |
+| First four files | 315,900 | 316,162 | +262 |
+| **All files** | **542,845** | **543,529** | **+684** |
+
+Putting `book2` first shifts costs in the same direction as the per-book
+gap with the encode.su entry. Its actual coding order is unknown. The
+two books together saved 366 bytes, the two papers cost 628 more, and
+the remaining files cost another 422. The entry keeps `book1` first.
+
+A single 128-unit network and the context mixer coded the normalized
+books in 290,583 estimated bytes with each book kept together. Alternating
+4,096-byte blocks added 6,952 bytes. Even 327,680-byte blocks added
+1,804. These comparisons exclude the cost of describing splits. Swapping
+the two whole books instead saved 65 bytes in that test.
+
+The articles in `news` have independent headers and bodies. In a separate
+four-network test after both books and papers, placing articles with shared
+vocabulary next to each other reduced `news` from 78,675.50 to 78,182.86
+estimated bytes. The five subsequent text files went from 50,364.09 to
+50,372.00. The 485-byte combined saving would have to cover the original
+order of 241 articles and code to undo the rearrangement. An arbitrary
+permutation takes about 196 bytes at a uniform probability. We kept the
+original article order.
+
 ## Article lengths and object alignment
 
 The `news` transform reconstructs 241 article lengths from boundaries.
@@ -175,9 +585,9 @@ alongside the mean gave the best result at 182,898 bytes.
 The 513,216 bytes represent a 1,728 × 2,376 monochrome fax. Each row
 has 216 bytes, most significant bit first. The left column contains
 several diagrams and the right column contains the densest paragraph.
-The first 13 files still emit exactly 537,796 bytes before the image.
-For consistency with the per-file table below, the four final arithmetic
-coder bytes are counted in the first file.
+The first 13 files at this revision emitted 537,796 bytes before the
+image. This historical comparison counts the four final arithmetic
+coder bytes in the first file.
 
 ### Font experiment
 
@@ -280,7 +690,7 @@ gave 15,946 bytes for the page, seven gave 15,843, fourteen gave 15,770,
 and twenty-two gave 15,784. These are stream comparisons only. They
 omit code for the different input windows, model sizes, training
 schedules and auxiliary predictions. The 14,794-byte figure from the
-forum post remains 1,281 bytes below the page in the complete entry.
+forum post was 1,281 bytes below the page in `b2d6845`.
 
 ### Size accounting and verification
 
@@ -487,19 +897,22 @@ archive budget with a much smaller memory footprint.
 - Averaging log odds saved 101 bytes over averaging probabilities when
   tested on the same six networks.
 
-### Reproducing the book1 letter widths
+### Reproducing the book1 widths
 
 `fit_widths.cpp` fits a small line-break predictor to spaces and newlines
-before lowercase continuations in `book1`. The fit averages the second
-half of twelve passes over the book. Each letter's width adjustment is quantized in
-steps of 0.05 and encoded relative to the character `K`. The resulting
-26 characters are included in the measured decoder size.
+before lowercase continuations in `book1`. The fit averages the last six
+of twelve passes over the book. The decoder at `7729a8c` used 26 lowercase
+letter adjustments. Including spaces, capitals, digits and punctuation
+saved 182 stream bytes at a cost of 44 compressed decoder bytes in an
+isolated rebuild of that version. The 91 entries below cover ASCII 32
+through 122. Subtract the value of `K` from each byte and divide by 14
+to obtain the adjustment to a unit character width.
 
 ```sh
 mkdir -p build
 c++ -std=c++17 -O3 -ffp-contract=off fit_widths.cpp -o build/fit_widths
 build/fit_widths < corpus/book1
-# MNIPLCMPDHOCYPNOLGGEOJTKLJ
+# IMXKKKKKKKKIDBSKKIKKKKKKKKJJJKJNKSSOMMMOTNKKMOOSLKLOWLLSKNKKKKKKKLMJNLELNFINFUNMNLHHGNKQKLJ
 ```
 
 ## Earlier single-network trials

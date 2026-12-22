@@ -1,4 +1,4 @@
-// Reproduce the 26 lowercase letter adjustments in Breaks from book1.
+// Reproduce the width adjustments for ASCII 32 through 122 in Breaks.
 // This experiment runs offline. The decoder only needs its output string.
 #include <algorithm>
 #include <cmath>
@@ -30,7 +30,7 @@ int main() {
                 for (auto j = start; j < end; ++j)
                     width[std::max(32, int(text[j]))] += error * (j < i ? 1 : .75) * .002 / pass;
                 if (pass > 6) {
-                    for (int c = 'a'; c <= 'z'; ++c)
+                    for (int c = ' '; c <= 'z'; ++c)
                         total[c] += width[c];
                     ++count;
                 }
@@ -41,8 +41,8 @@ int main() {
     }
     if (!count)
         return 1;
-    // Round to hundredths, then encode steps of 0.05 relative to 'K'.
-    for (int c = 'a'; c <= 'z'; ++c)
-        std::putchar('K' + std::lround(std::round(100 * total[c] / count) / 5));
+    // A unit represents 1/14 of a character. 'K' is the zero adjustment.
+    for (int c = ' '; c <= 'z'; ++c)
+        std::putchar('K' + std::lround(14 * total[c] / count));
     std::putchar('\n');
 }

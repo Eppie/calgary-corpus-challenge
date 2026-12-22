@@ -35,16 +35,22 @@ using U = std::uint32_t;
 // Small counts record both outcomes. Discount long runs after a surprise
 // so a previously certain context can start predicting the opposite bit.
 struct Counts {
-    // The last three bits distinguish runs from alternating outcomes
-    // with the same quantized counts.
-    std::uint8_t n[2], recent;
-    void update(unsigned bit) {
-        auto &a = n[bit], &b = n[1 - bit];
-        if (a < 255)
-            ++a;
-        recent = (recent * 2 + bit) & 7;
+    // High byte for the larger count, four bits for the other count,
+    // one bit for the majority symbol and three for the last observations.
+    std::uint16_t code;
+    int n(U bit) const { return bit == (code >> 3 & 1) ? code >> 8 : code >> 4 & 15; }
+    void update(U obs) {
+        U bit = obs;
+        U a = std::min(255, n(bit) + 1), b = n(bit ^ 1);
         if (b > 5)
             b = 4 + (b >> 2);
+        if (b > a) {
+            U t = a;
+            a = b;
+            b = t;
+            bit ^= 1;
+        }
+        code = (a << 8) + (b << 4) + (bit << 3) + ((code * 2 + obs) & 7);
     }
 };
 // Each bucket holds all 15 prefixes of a four-bit tree.
@@ -81,7 +87,7 @@ struct State {
     int age;
 };
 // A byte trie makes a second prediction by partial matching. Visit
-// longer histories first and exclude their symbols from shorter ones.
+// longer histories first and add their predictions to those from shorter suffixes.
 // prob[256..511] contains the byte distribution. Its binary tree gives
 // conditional bit probabilities for every partial byte.
 struct Ppm {
@@ -90,8 +96,8 @@ struct Ppm {
         unsigned char value, count;
     };
     static constexpr int depth = 10;
-    // The Calgary run uses 8,063,757 nodes. Bound the pool for a 4 GB host.
-    static constexpr U capacity = 9000000;
+    // The transformed corpus visits fewer than eight million nodes.
+    static constexpr U capacity = 8100000;
     Node nodes[capacity];
     U active[depth + 1], available = 0;
     float prob[512];
@@ -99,34 +105,28 @@ struct Ppm {
     void predict() {
         std::memset(prob + 256, 0, 256 * sizeof(float));
         float mass = 1;
-        int unseen = 256;
         for (int i = limit; i >= 0; i--) {
             int total = 0, unique = 0, ones = 0;
             for (U j = nodes[active[i]].child; j; j = nodes[j].next) {
                 auto &n = nodes[j];
-                if (!prob[256 + n.value]) {
-                    ++unique;
-                    total += n.count;
-                    ones += n.count == 1;
-                }
+                ++unique;
+                total += n.count;
+                ones += n.count == 1;
             }
             if (!unique)
                 continue;
-            float esc = .7f * (ones + .5f * (unique - ones));
-            float scale = mass / (total - .4f * unique + esc);
+            float esc = 1.4f * (ones + .5f * (unique - ones));
+            if (unique == 1)
+                esc *= .75f;
+            float scale = mass / (total - .25f * unique + esc);
             for (U j = nodes[active[i]].child; j; j = nodes[j].next) {
                 auto &n = nodes[j];
-                auto &p = prob[256 + n.value];
-                if (!p)
-                    p = scale * (n.count - .4f);
+                prob[256 + n.value] += scale * (n.count - .25f);
             }
             mass = std::max(1e-20f, scale * esc);
-            unseen -= unique;
         }
-        if (unseen)
-            for (int j = 256; j < 512; j++)
-                if (!prob[j])
-                    prob[j] = mass / unseen;
+        for (int j = 256; j < 512; j++)
+            prob[j] += mass / 256;
         for (int j = 255; j > 0; j--)
             prob[j] = prob[2 * j] + prob[2 * j + 1];
     }
@@ -207,7 +207,7 @@ struct Geo {
         int n;
         double decay, step, scale;
         bool logistic;
-        double p[32][32] = {}, x[32] = {}, w[32] = {};
+        double p[80][80] = {}, x[80] = {}, w[80] = {};
         double avg = 2000, pred = 0, mass = 0, weight = .2;
         double cdf(double edge) {
             double z = (edge - pred) / avg;
@@ -215,14 +215,16 @@ struct Geo {
                             : .5 + .5 * z / std::sqrt(z * z + scale);
         }
         // Recursive least squares with exponential forgetting. Update the two
-        // triangles together to preserve symmetry over the full sample stream.
+        // triangles together to preserve symmetry. Scale the weight of an
+        // observation by recent signal power and reduce it for outliers.
         void update(double error, double v) {
-            double y[32] = {}, den = decay;
+            double y[80] = {}, ratio = avg / 2000, start = decay * ratio * ratio, den = start;
             for (int j = 0; j < n; j++) {
                 for (int k = 0; k < n; k++)
                     y[j] += p[j][k] * x[k];
                 den += x[j] * y[j];
             }
+            den += start * std::abs(error) / avg;
             for (int j = 0; j < n; ++j) {
                 double t = y[j] / den;
                 w[j] += error * t;
@@ -232,17 +234,17 @@ struct Geo {
             for (int j = n - 1; j; j--)
                 x[j] = x[j - 1];
             x[0] = v;
-            avg += step * (std::min(16 * avg, std::abs(error)) - avg);
+            avg += step * (std::min(64 * avg, std::abs(error)) - avg);
         }
-    } filters[5] = {{24, .984, .03, .7, true},
-                    {8, .93, .08, .55, true},
-                    {32, .997, .12, .7, true},
-                    {3, .89, .48, 1.5, false},
-                    {28, .965, .08, .55, true}};
+    } filters[5] = {{36, .988, .06, .625, true},
+                    {7, .925, .15, .625, true},
+                    {80, .997, .06, .65, true},
+                    {2, .82, .5, 1.4, false},
+                    {20, .97, .2, .65, true}};
     Geo() {
         for (auto &f : filters)
             for (int i = 0; i < f.n; ++i)
-                f.p[i][i] = 1e-3;
+                f.p[i][i] = 1e-07;
     }
     template <class Coder> unsigned process(Coder &coder, unsigned raw) {
         for (auto &f : filters) {
@@ -254,7 +256,7 @@ struct Geo {
         int lo = -77823, hi = 77823;
         double l = 0, r = 1;
         // Split the ordered grid at the probability mass of the midpoint.
-        // The short, heavy-tailed filter keeps probability in the tails.
+        // The shortest predictor keeps probability in the tails.
         while (lo < hi) {
             int mid = lo + (hi - lo) / 2;
             double q = 0;
@@ -276,11 +278,11 @@ struct Geo {
         double total = 0;
         for (auto &f : filters) {
             f.mass = f.cdf(.5 * (v + value(lo + 1))) - f.cdf(.5 * (v + value(lo - 1)));
-            total += f.weight*f.mass;
+            total += f.weight * f.mass;
             f.update(v - f.pred, v);
         }
         for (auto &f : filters)
-            f.weight = .992 * f.weight * (1 + .35 * (f.mass / total - 1)) + .008 / 5;
+            f.weight = .985 * f.weight * (1 + .35 * (f.mass / total - 1)) + .015 / 5;
         return pack(v);
     }
 };
@@ -288,9 +290,9 @@ struct Geo {
 // Online byte LSTM with sparse N-gram input weights.
 struct RNN {
     static_assert(sizeof(float) == 4 && sizeof(U) == 4);
-    // Hidden width, four gates, backpropagation window and number of
+    // Hidden width, three gate vectors, backpropagation window and number of
     // input embeddings. Both passes reduce in blocks of eight floats.
-    static constexpr int H = 224, K = 4 * H, T = 16, Q = 14;
+    static constexpr int H = 512, K = 3 * H, T = 32, Q = 14;
     static constexpr U rowCount = (1u << 16) + 256;
     struct Frame {
         U ids[Q];
@@ -317,27 +319,46 @@ struct RNN {
         void step(float *e, float rate) {
             for (int i = 0; i < K; ++i) {
                 v[i] = v[i] * .9999f + e[i] * e[i];
-                w[i] = w[i] + rate * e[i] / std::sqrt(.00005f + v[i]);
+                w[i] = w[i] + rate * e[i] / std::sqrt(5e-05f + v[i]);
             }
         }
     };
     Row *rows = nullptr;
     // Exponentially weighted gradient moments for the recurrent and output
     // matrices. Embeddings instead update only the rows that were used.
-    struct Mat {
-        float w[H * K], g[H * K], m[H * K], v[H * K];
-        void step(int size) {
-            for (int i = 0; i < size; ++i) {
-                float a = std::clamp(g[i], -5.f, 5.f);
-                m[i] += .1f * (a - m[i]);
-                v[i] += .001f * (a * a - v[i]);
-                w[i] += 0.0018f * m[i] / std::sqrt(v[i] + .00001f);
-                g[i] = 0;
-            }
+    template <int Size> struct Mat {
+        float w[Size], m[Size], v[Size];
+        // Recompute each block of matrix gradients from the saved
+        // frames, in reverse chronological order. Apply it immediately
+        // so no full gradient matrix has to cross the cache on each step.
+        void step(const Frame *f) {
+            constexpr int R = 4, B = 8, size = Size, S = size / H;
+            static_assert(S % B == 0 && H % R == 0);
+            for (int y = 0; y < H; y += R)
+                for (int x = 0; x < S; x += B) {
+                    alignas(64) float buf[R][B] = {};
+                    for (int n = T; n > 0; --n) {
+                        auto e = (S == K ? f[n].x : f[n].err) + x;
+                        auto h = f[n - (S == K)].h + y;
+                        for (int r = 0; r < R; r++)
+                            for (int j = 0; j < B; j++)
+                                buf[r][j] += h[r] * e[j];
+                    }
+                    for (int r = 0; r < R; r++)
+                        for (int j = 0; j < B; j++) {
+                            int i = (y + r) * S + x + j;
+                            float a = std::clamp(buf[r][j], -5.f, 5.f);
+                            m[i] += .5f * (a - m[i]);
+                            v[i] += .00025f * (a * a - v[i]);
+                            w[i] += (size == H * K ? .001f : .00175f) * (m[i] + .5f * (a - m[i])) /
+                                    std::sqrt(v[i] + .00001f);
+                        }
+                }
         }
-    } r;
+    };
     static constexpr int W = 256;
-    Mat o;
+    Mat<H * K> r;
+    Mat<H * W> o;
     int t = 0;
     U seed, initial;
     float pred[512];
@@ -380,7 +401,8 @@ struct RNN {
         for (int i = 0; i < S; i += 8)
             for (int j = 0; j < 8; j++) {
                 v[j] += e[i + j] * w[i + j];
-                g[i + j] += e[i + j] * a;
+                if (g)
+                    g[i + j] += e[i + j] * a;
             }
         return reduce(v);
     }
@@ -391,14 +413,16 @@ struct RNN {
     }
     static float sig(float x) { return .5f + .5f * tanh1(.5f * x); }
     // Embed the previous bytes and word contexts. Gate order is candidate,
-    // input, forget, output. The softmax tree supplies conditional bit odds.
+    // forget and output. The input gate is one minus the forget gate.
+    // The softmax tree supplies conditional bit odds.
     void forward(const U *ctx, U index) {
         Frame &a = f[t];
         Frame &b = f[++t];
         constexpr U order[][Q] = {{1, 14, 15, 16, 17, 24, 25, 28, 40, 41, 42, 43, 44, 45},
                                   {1, 2, 3, 4, 14, 5, 15, 6, 16, 24, 25, 26, 27, 28},
                                   {1, 14, 15, 16, 17, 24, 25, 26, 27, 28, 47, 51, 53, 60},
-                                  {1, 2, 3, 14, 15, 16, 19, 24, 25, 30, 41, 42, 43, 47}};
+                                  {1, 2, 3, 14, 15, 16, 19, 24, 25, 30, 41, 42, 43, 47},
+                                  {1, 2, 14, 15, 16, 17, 25, 26, 28, 40, 41, 42, 59, 60}};
         for (int i = 0; i < Q; i++) {
             // Salt each network's embedding map to decorrelate collisions.
             U key = ctx[order[index][i]] + i * 0x9e3779b9u + initial * 53323;
@@ -412,10 +436,9 @@ struct RNN {
             float *g = b.x + j;
             g[0] = tanh1(g[0]);
             g[H] = sig(g[H]);
-            g[2 * H] = sig(g[2 * H] + 1.f);
-            g[3 * H] = sig(g[3 * H]);
-            b.c[j] = g[2 * H] * a.c[j] + g[0] * g[H];
-            b.h[j] = tanh1(b.c[j]) * g[3 * H];
+            g[2 * H] = sig(g[2 * H]);
+            b.c[j] = g[H] * a.c[j] + (1 - g[H]) * g[0];
+            b.h[j] = tanh1(b.c[j]) * g[2 * H];
         }
         for (float &v : b.err)
             v = 0;
@@ -440,32 +463,34 @@ struct RNN {
             auto &a = f[m - 1];
             auto &b = f[m];
             for (int j = 0; j < H; ++j)
-                dh[j] += back<W>(o.g + j * W, o.w + j * W, b.h[j], b.err);
+                dh[j] += back<W>(nullptr, o.w + j * W, 0, b.err);
             for (int j = 0; j < H; ++j) {
                 auto *g = b.x + j;
                 float z = tanh1(b.c[j]);
-                dc[j] = std::clamp(dc[j] + dh[j] * g[3 * H] * (1 - z * z), -4.f, 4.f);
-                d[j] = dc[j] * g[H] * (1 - g[0] * g[0]);
-                d[j + H] = dc[j] * g[0] * g[H] * (1 - g[H]);
-                d[j + 2 * H] = dc[j] * a.c[j] * g[2 * H] * (1 - g[2 * H]);
-                d[j + 3 * H] = dh[j] * z * g[3 * H] * (1 - g[3 * H]);
-                dc[j] *= g[2 * H];
+                dc[j] = std::clamp(dc[j] + dh[j] * g[2 * H] * (1 - z * z), -4.f, 4.f);
+                d[j] = dc[j] * (1 - g[H]) * (1 - g[0] * g[0]);
+                d[j + H] = dc[j] * (a.c[j] - g[0]) * g[H] * (1 - g[H]);
+                d[j + 2 * H] = dh[j] * z * g[2 * H] * (1 - g[2 * H]);
+                dc[j] *= g[H];
             }
             for (int j = 0; j < H; ++j)
-                dh[j] = back<K>(r.g + j * K, r.w + j * K, a.h[j], d);
+                dh[j] = back<K>(nullptr, r.w + j * K, 0, d);
             for (int i = 0; i < Q; ++i)
-                rows[b.ids[i]].step(d, i == 0 ? 0.17f : .07f);
+                rows[b.ids[i]].step(d, i == 0 ? .17f : .07f);
+            // This frame no longer needs its gate activations.
+            // Keep their derivatives here until the matrix update.
+            std::memcpy(b.x, d, sizeof d);
         }
-        r.step(H * K);
-        o.step(H * W);
+        r.step(f);
+        o.step(f);
         f[0] = f[T];
         t = 0;
     }
 };
 
 struct Model {
-    static constexpr U networks = 4;
-    RNN net[networks] = {1962, 3188, 8092, 8705};
+    static constexpr U networks = 5;
+    RNN net[networks] = {1962, 3188, 8092, 8705, 5748};
     U target = 0;
     Ppm ppm;
     static constexpr U slots = 1u << 22;
@@ -474,7 +499,7 @@ struct Model {
     Bucket *table = new Bucket[1u << 25]();
     Mixer mixers[146000];
     float acc[146000];
-    float mix2[3072][M], mix5[65536][M], mix6[65536][M];
+    float mix2[3072][M], mix5[32768][M], mix6[65536][M];
     float mix3[4096][M], mix4[4096][M];
     State st[N][2048];
     float logs[256], odds[4097], sigmoid[8193];
@@ -489,18 +514,6 @@ struct Model {
     bool pic = false, binary = false;
 
     bool fields = false;
-    // All files share the history tables. Only the LSTMs start over
-    // when the corpus switches from text to object code.
-    void start_file(const char *name) {
-        if (!std::strcmp(name, "obj1"))
-            for (auto &model : net)
-                model.initialize();
-        fields = (!std::strcmp(name, "news") || !std::strcmp(name, "bib") ||
-                  !std::strcmp(name, "trans") || !std::strncmp(name, "prog", 4));
-        pic = std::strcmp(name, "pic") == 0;
-        binary = std::strcmp(name, "geo") == 0 || std::strcmp(name, "obj1") == 0 ||
-                 std::strcmp(name, "obj2") == 0;
-    }
 
     ~Model() { delete[] table; }
     Model() {
@@ -534,7 +547,7 @@ struct Model {
             auto &b = table[i ^ k];
             if (b.tag == tag)
                 return b;
-            int weight = b.tree[0].n[0] + b.tree[0].n[1];
+            int weight = b.tree[0].n(0) + b.tree[0].n(1);
             if (weight < score) {
                 score = weight;
                 best = &b;
@@ -574,11 +587,9 @@ struct Model {
         using Vec = float[H];
         Vec w[Np], v[H], c, h, o;
         float a[Np], z;
-        // Odd seeds use -1 for white, even seeds use zero.
-        // The denser inputs use a smaller step size.
-        U initial, seed;
+        U seed;
         U random() { return seed = seed * 1664525 + 1013904223; }
-        Fax(U s) : initial(s), seed(s) {
+        Fax(U s) : seed(s) {
             for (auto &row : w)
                 for (float &x : row)
                     x = noise();
@@ -589,6 +600,8 @@ struct Model {
                 x = noise();
         }
         float noise() { return float(random() >> 8) * 1.1e-8f - .092f; }
+        // Non-ink and ink take values -0.5 and 1. The local ink counts
+        // use the decoded bits directly.
         // Inputs are eight pixels to the left, a bias, a 15 x 12
         // rectangle in preceding rows, and 16 local ink counts.
         float forward(const U *p) {
@@ -601,7 +614,7 @@ struct Model {
                     int d = k < 8    ? -1 - k
                             : k == 8 ? 0
                                      : -1728 * (1 + (k - 9) / 15) + 7 - (k - 9) % 15;
-                    x = (!d || (p[d] & 1)) ? 1.f : -(initial & 1 ? 1.f : 0.f);
+                    x = (!d || (p[d] & 1)) ? 1.f : -.5f;
                 }
                 a[k] = x;
                 if (x)
@@ -639,8 +652,9 @@ struct Model {
                     for (int j = 0; j < H; j++)
                         w[k][j] += a[k] * d[j];
         }
-    } fax[4] = {72, 99, 600, 643};
-    U pool[4200000], used = 0;
+    } fax[6] = {72, 99, 600, 643, 124, 817};
+    // There are 845,609 nonblank neighborhoods in this page.
+    U pool[900000], used = 0;
     void patch(float *x, U near) {
         U i = now;
         U key = near + 256 * ((bits[i - 1] >> 3) & 7) + 2048 * (bits[i - 3456 + 2] & 31);
@@ -657,7 +671,7 @@ struct Model {
         float sum = 0;
         for (auto &f : fax)
             sum += f.forward(bits + now);
-        sum /= 4;
+        sum /= 6;
         x[D - 8] = std::clamp(sum, -9.f, 9.f) * 6.f;
         x[D - 7] = (squash(sum) - .5f) * 4;
         float v[2] = {};
@@ -751,8 +765,7 @@ struct Model {
             pair = pair * 256 + byte;
 
         // Track 16-bit instruction patterns and probable operand words.
-        // The news transform removed 3,281 bytes. Add one to the position
-        // only in binary contexts to restore the old phase modulo 2 and 4.
+        // These are predictor hints only. Every byte is coded losslessly.
         if (binary && ((pos + 1) & 1)) {
             U w = back(1) * 256 + byte;
             if (w == 0x4e56) {
@@ -966,9 +979,10 @@ struct Model {
                     history2};
         if (word)
             positions[word & 65535] = pos;
+        U alternate[N];
         if (binary) {
-            // Supply stride contexts to the LSTMs before the mixer
-            // replaces slots 14..55 with instruction features.
+            // Build a second view of the previous bytes at fixed strides.
+            std::memcpy(alternate, ctx, sizeof ctx);
             U phase = (pos + 1) & 3;
             U bin[] = {d,           back(8), d * 256 + back(8), d * 256 + a,
                        b * 256 + d, phase,   phase * 256 + a,   phase * 256 + d};
@@ -976,27 +990,12 @@ struct Model {
                          back(8) * 256 + back(16), b * 256 + d,      b * 256 + back(6),
                          h[2] * 256 + d,           a * 256 + back(6)};
             for (int i = 0; i < 8; i++) {
-                ctx[14 + i] = bin[i] + 0xc381ac91;
-                ctx[24 + i] = other[i] + 0x72fa63;
-                ctx[40 + i] = back(2 * i + 2) * 257 + back(2 * i + 4);
+                alternate[14 + i] = bin[i] + 0xc381ac91;
+                alternate[24 + i] = other[i] + 0x72fa63;
+                alternate[40 + i] = back(2 * i + 2) * 257 + back(2 * i + 4);
             }
         }
-        // Each LSTM sees the original contexts. File-specific patterns below
-        // are additional signals for the bit mixers.
-        if (!pic) {
-            // Update with the previous byte, then combine the predictions
-            // in a fixed order. The four networks have independent state.
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(4)
-#endif
-            for (U k = 0; k < networks; k++) {
-                auto &model = net[k];
-                if (model.t)
-                    model.update(target);
-                model.forward(ctx, k);
-            }
-        }
-        if (binary) {
+        if (binary && pos >= 2300363) {
             U q = (pos + 1) & 1, key = q ? a + 1 : 0;
 
             U tmp[] = {prior,
@@ -1044,6 +1043,21 @@ struct Model {
             for (int i = 0; i < 42; i++)
                 ctx[14 + i] = tmp[i] * 257 + key;
         }
+        // Mix two sets of inputs in the object files. Some networks use
+        // the stride features and the rest share instruction features with the bit mixer.
+        if (!pic) {
+            // Update with the previous byte, then combine the predictions
+            // in a fixed order. The networks have independent state.
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(networks)
+#endif
+            for (U k = 0; k < networks; k++) {
+                auto &model = net[k];
+                if (model.t)
+                    model.update(target);
+                model.forward(binary && !(25 >> k & 1) ? alternate : ctx, k);
+            }
+        }
         // Structured text features include the header field, first bytes,
         // delimiter history, bracket nesting, column and recent numbers.
         U k = header, v = first, col = prevline ? back(pos - prevline) : 0;
@@ -1074,6 +1088,11 @@ struct Model {
         if (fields)
             for (int j = 0; j < 24; ++j)
                 ctx[j + 32] = tables[j];
+        U bestByte = 0;
+        if (!pic)
+            for (U i = 1; i < 256; i++)
+                if (net[0].pred[256 + i] > net[0].pred[256 + bestByte])
+                    bestByte = i;
         U pixels[13] = {};
         if (pic)
             for (int i = 1; i <= 12; i++) {
@@ -1095,15 +1114,14 @@ struct Model {
                 U order = 0;
                 for (int j = 0; j < N; ++j) {
                     const auto &history = rows[j]->tree[pic && j >= 12 ? 0 : path - 1];
-                    const auto *n = history.n;
-                    int l = n[0], r = n[1];
+                    int l = history.n(0), r = history.n(1);
                     if (!(l | r)) {
                         states[j] = nullptr;
                         continue;
                     }
                     if (j < 10)
                         order = j;
-                    State &v = st[j][256 * history.recent + quant(l) * 16 + quant(r)];
+                    State &v = st[j][256 * (history.code & 7) + quant(l) * 16 + quant(r)];
                     states[j] = &v;
                     if (!v.age)
                         v.p = (r + .25f) / (l + r + .5f);
@@ -1184,7 +1202,9 @@ struct Model {
                 // Share image mixers across progressively shorter edge prefixes.
                 if (pic) {
                     for (int j = 0; j < 16; j++)
-                        id[j] = 45000 + 256 * j + (near & (255 >> (j % 8)));
+                        id[j] = 45000 + 256 * j +
+                                (j < 8 ? (near & (255 >> j)) + 4096 * ((now - 50000) % 1728 < 820)
+                                       : near >> (j - 8));
                 }
                 if (binary) {
                     id[4] = 768 + (op & 4095);
@@ -1193,15 +1213,20 @@ struct Model {
                     id[14] = 41200 + ((pos + 1) & 1) * 64 + s * 8 + skip;
                     id[15] = 41600 + (prefix * 16 + (op >> 12));
                 }
+                if (!pic)
+                    id[30] = 141000 + bestByte * 8 + s;
                 float *blend = mix2[order * 64 + m * 8 + s + (binary ? 1024 : pic ? 2048 : 0)];
-                // Add independent corrections for prefix and byte histories.
+                // Combine experts for this prefix, byte history and word state.
                 float *b2 = mix3[prefix * 16 + (a >> 4)];
                 float *b3 = mix4[((a << 4) ^ b) & 4095];
                 float *b4 = mix5[((classes & 4095) * 8 + s)],
                       *b5 = mix6[((word * 31 + prefix) & 65535)];
+                float boost = (pic ? x[D - 8] * .25f : x[D - 16] * .5f);
+                if (!pic)
+                    x[D - 16] = boost * 3.0f;
                 float z[M], sum = 0;
                 for (int j = 0; j < M; ++j) {
-                    z[j] = std::clamp(mixers[id[j]].dot(x), -12.f, 12.f);
+                    z[j] = std::clamp(mixers[id[j]].dot(x) + boost * .4f, -12.f, 12.f);
                     sum += (blend[j] + b2[j] + b3[j] + b4[j] + b5[j]) * z[j];
                 }
                 // Scale updates by feature energy and each mixer's
@@ -1209,19 +1234,40 @@ struct Model {
                 float norm = 0;
                 for (int k = 0; k < D; k++)
                     norm += x[k] * x[k];
-                float scale = std::sqrt((pic ? 200.f : 800.f) / (norm + 120.f));
+                float scale = std::sqrt(
+                    (pic ? 200.f : 800.f) /
+                    (norm + (binary ? 30.f : (pos < 767389 || fields || pic ? 120.f : 300.f))));
                 float p = squash(sum);
-                unsigned p0 = std::clamp(int((1 - p) * 65536 + .5f), 1, 65535);
+                // Fit small corrections to the final log odds. Neighboring
+                // bins share an observation in proportion to its position.
+                constexpr int maps = 4;
+                static float residual[maps][65536][33];
+                float nz = boost;
+                U key[] = {prefix * 128 + 4 * std::clamp(int(16 + .5f * (sum - nz)), 0, 31) +
+                               std::min(3u, wlen),
+                           (prefix * 256 + (a << 4) + b) & 65535,
+                           prefix * 32 + std::clamp(int(16 + 2 * nz), 0, 31),
+                           prefix * 256 + bestByte};
+                float u = std::clamp(sum * .75f + 16.f, 0.f, 31.999f);
+                float frac = u - int(u), *bins[maps], score = sum;
+                for (int k = 0; k < maps; k++) {
+                    float *v = bins[k] = residual[k][key[k]] + int(u);
+                    score += v[0] * (1 - frac) + v[1] * frac;
+                }
+                float adjusted = pic ? p : squash(score);
+                unsigned p0 = std::clamp(int((1 - adjusted) * 65536 + .5f), 1, 65535);
                 unsigned bit = coder.bit(p0, (input >> s) & 1);
 
                 if (pic) {
                     bits[now] = bits[now - 1] * 2 + bit;
                     // The current training target only becomes available
                     // here. Replays are sampled from this prefix of the page.
-                    if (used && pool[used - 1] == now)
+                    if (used && pool[used - 1] == now) {
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(2)
+#endif
                         for (auto &f : fax) {
-                            float lr =
-                                (f.initial & 1 ? .65f : 1.f) * 0.003f / (1 + used * .0000035f);
+                            float lr = .003f / (1 + used * .0000035f);
                             f.train(bit, lr, *this);
                             for (int k = 0; k < 4; k++) {
                                 U at = pool[(std::uint64_t(f.random()) * used) >> 32];
@@ -1229,7 +1275,14 @@ struct Model {
                                 f.train(bits[at], lr, *this);
                             }
                         }
+                    }
                     now++;
+                }
+                float correction =
+                    .00045f * (bit - adjusted) / (1.f / 256 + adjusted * (1 - adjusted));
+                for (auto v : bins) {
+                    v[0] += correction * (1 - frac);
+                    v[1] += correction * frac;
                 }
                 // Train both layers only after the real bit is known.
                 for (int j = 0; j < M; ++j) {
@@ -1238,15 +1291,26 @@ struct Model {
                     float local = (bit - squash(z[j]));
                     float joint = (bit - p) * (blend[j] + b2[j] + b3[j] + b4[j] + b5[j]);
                     float &err = acc[id[j]];
-                    err = err * .9995f + local * local;
-                    float multiplier = scale / std::sqrt(1 + err * 0.06f);
-                    mixers[id[j]].train(x, multiplier *
-                                               (local * (binary   ? .001f
-                                                         : fields ? .0006f
-                                                                  : .0002f) +
-                                                joint * 0.045f) *
-                                               (j < 4 ? .65f : 1.1f));
-                    float delta = z[j] * (bit - p) * .00005f;
+                    err = err * (pic            ? .99975f
+                                 : binary       ? .998f
+                                 : pos < 767389 ? .99995f
+                                                : .9995f) +
+                          local * local;
+                    float multiplier =
+                        scale / std::sqrt((pic ? 1.f : .15f) + err * (binary ? .015f : .06f));
+                    mixers[id[j]].train(
+                        x, multiplier *
+                               (local * (binary   ? .001f
+                                         : fields ? .0006f
+                                                  : (pos < 767389 ? .0001f : .0002f)) +
+                                joint * (binary || fields ? .09f : .045f)) *
+                               (j < 4 ? (pos < 767389 || pic || fields || binary ? .65f : 1.6f)
+                                      : 1.1f));
+                    float delta = z[j] * (bit - p) *
+                                  (pic            ? .000025f
+                                   : binary       ? .0001f
+                                   : pos < 767389 ? .00003f
+                                                  : .00005f);
                     blend[j] += delta;
                     b2[j] += delta;
                     b3[j] += delta;
@@ -1261,7 +1325,7 @@ struct Model {
                         v.p += (bit - v.p) / (v.age + 4);
                     }
                 }
-                if (length && ((remap(buffer[match & mask]) >> s) & 1) != int(bit))
+                if (length && ((remap(buffer[match & mask]) >> s) & 1) != bit)
                     length = 0;
                 path = 2 * path + bit;
                 prefix = 2 * prefix + bit;
@@ -1292,57 +1356,87 @@ constexpr unsigned int corpus_size() {
 }
 
 // Keep the large zero-initialized model in BSS, outside the function template.
-static Model corpus_model;
+static Model model;
 
 // The books and papers share a space/newline symbol. Once all normalized
 // text is available, word length and line width help restore each break.
 struct Breaks {
-    unsigned char text[corpus_size() + 4];
-    struct Count {
-        int n[2];
-    };
-    Count counts[1 << 21];
-    float w[192][24];
+    // The largest normalized book, four lookahead bytes and a second
+    // region for the event flags while encoding. Also used by news.
+    unsigned char text[2 * 767389 + 4];
+    int counts[1 << 21][2];
+    float w[192][31];
     float logs[65536];
     Breaks() {
         for (int i = 0; i < 65536; i++)
-            logs[i] = std::log(i + .2);
+            logs[i] = std::log(i + 0.05);
     }
 
     template <class Coder>
     bool predict(Coder &coder, U *contexts, unsigned section, unsigned value) {
-        Count *c[24];
-        float x[24];
+        int *c[31];
+        float x[31];
         float z = 0;
         auto row = w[section];
-        for (U i = 0; i < 24; i++) {
-            c[i] = &counts[Model::hash(contexts[i] + i * 1234567u) & ((1 << 21) - 1)];
-            auto &n = c[i]->n;
+        for (U i = 0; i < 31; i++) {
+            c[i] = counts[Model::hash(contexts[i] + i * 1234567u + 0x719a341) & ((1 << 21) - 1)];
+            auto n = c[i];
             x[i] = logs[n[1]] - logs[n[0]];
             z += x[i] * (w[0][i] + row[i]);
         }
         float p = 1 / (1 + float(std::exp(-double(z))));
         int b = coder.bit(std::clamp(int(65536 * (1 - p) + .5), 1, 65535), value);
-        for (int i = 0; i < 24; i++) {
-            auto &n = c[i]->n;
+        for (int i = 0; i < 31; i++) {
+            auto n = c[i];
             if (++n[b] == 65535) {
                 n[0] >>= 1;
                 n[1] >>= 1;
             }
-            w[0][i] += .0006f * x[i] * (b - p);
-            row[i] += .003f * x[i] * (b - p);
+            w[0][i] += 0.0012f * x[i] * (b - p);
+            row[i] += 0.003f * x[i] * (b - p);
         }
         return b;
     }
 
     template <bool encoding, class Coder>
-    bool process(Coder &coder, unsigned char *original, U size, U file) {
+    bool process(Coder &coder, unsigned char *dst, U originalSize, U file) {
         auto *data = text;
-        std::memset(data + size, 0, 4);
-        for (U i = 0; i < size; ++i)
-            data[i] =
-                corpus_model.process(coder, encoding ? (original[i] == 10 ? 32 : original[i]) : 0);
-        U history = 0, col = 0, lines = 0, spaces = 0, position = 0;
+        const U size = file ? originalSize : 767389;
+        // Collapse normal line endings into spaces. Also join each of
+        // book1's split words and remember the offset from its preceding space.
+        U marker = 0;
+        if constexpr (encoding) {
+            auto *events = data + size + 4;
+            U used = 0, last = size;
+            for (U i = 0; i < originalSize; ++i) {
+                if (!file && dst[i] == '+') {
+                    if (last >= used || events[last] || used - last >= 64 ||
+                        i + 1 == originalSize || dst[++i] != 10)
+                        return false;
+                    events[last] = used - last + 1;
+                } else {
+                    if (used >= size)
+                        return false;
+                    U a = dst[i];
+                    data[used] = a == 10 ? 32 : a;
+                    if (data[used] == 32)
+                        last = used;
+                    events[used++] = a == 10;
+                }
+            }
+            if (used != size)
+                return false;
+            std::memset(data + size, 0, 4);
+            for (U i = 0; i < size; ++i)
+                if (model.process(coder, data[i]) != data[i])
+                    return false;
+        } else {
+            std::memset(data + size, 0, 4);
+            for (U i = 0; i < size; ++i)
+                data[i] = model.process(coder, 0);
+        }
+        U freq[6][64][2] = {}, out = 0, stop = 0;
+        U history = 0, col = 0, lines = 0, position = 0;
         for (U i = 0; i < size; ++i) {
             U a = data[i], b = data[i + 1], c = data[i + 2], d = data[i + 3];
             U f = a * 256 + b, g = f * 256 + c, h = g * 256 + d;
@@ -1355,17 +1449,26 @@ struct Breaks {
                 int size1 = 0, size2 = 0;
                 for (U j = i - col; j < i + len + 1; j++) {
                     U ch = data[j];
-                    // Fitted lowercase widths in units relative to K.
-                    int adjust = ch >= 97 && ch <= 122 ? "MNIPLCMPDHOCYPNOLGGEOJTKLJ"[ch - 97] - 75
-                                 : ch == 32            ? -3
-                                 : ch < 65             ? -6
-                                                       : 7;
+                    // Fitted character widths in units relative to K.
+                    int adjust = ch >= 32 && ch <= 122
+                                     ? "IMXKKKKKKKKIDBSKKIKKKKKKKKJJJKJNKSSOMMMOTNKKMOOSLKLOWLLSKNK"
+                                       "KKKKKKLMJNLELNFINFUNMNLHHGNKQKLJ"[ch - 32] -
+                                           75
+                                 : ch < 65 ? -6
+                                           : 7;
                     if (j < i)
                         size1 += adjust;
                     size2 += adjust;
                 }
-                U u = col + (file ? 0 : (size1 + 1000) / 20);
-                U v = width + (file ? 0 : (size2 + 1000) / 20);
+                U u = col + (file ? 0 : (size1 + 700) / 14);
+                U v = width + (file ? 0 : (size2 + 700) / 14);
+                auto classify = [](U v) {
+                    return v >= 'a' && v <= 'z'   ? 1
+                           : v >= 'A' && v <= 'Z' ? 2
+                           : v >= '0' && v <= '9' ? 3
+                                                  : 4 + v;
+                };
+                U t = classify(b), y = classify(prev);
                 U k[] = {1u << 28,
                          file,
                          col,
@@ -1375,7 +1478,6 @@ struct Breaks {
                          col * 65536 + ctx,
                          width * 65536 + ctx,
                          col * 256 + b,
-                         width * 256 + b,
                          prev,
                          ctx,
                          prev3,
@@ -1387,33 +1489,66 @@ struct Breaks {
                          lines & 65535,
                          u,
                          position,
-                         spaces,
                          v,
-                         u + 2 * v};
-                for (auto &t : k)
-                    t += 0x719a341;
-                if (predict(coder, k, 128 + file * 16 + std::min(15u, col / 6), original[i] == 10))
-                    data[i] = a = 10;
+                         u + 2 * v,
+                         ((u + v) / 4) * 65536 + t * 256 + y,
+                         (t * 256 + y) * 128 + u,
+                         (t * 256 + y) * 128 + v,
+                         col / 5 * 65536 + t * 256 + y,
+                         t * 256 + y,
+                         t * 65536 + ctx,
+                         ((lines & 255) / 5) * 128 + width,
+                         u * 128 + v,
+                         ((lines & 255) / 5) * 128 + col};
+                if constexpr (encoding) {
+                    marker = data[size + 4 + i];
+                }
+                // Predict a line ending before or within the next word.
+                // Zero means a normal newline. Nonzero positions split the word.
+                if (predict(coder, k,
+                            128 + file * 16 + std::min(15u, (u + v - (file ? 0 : 100)) / 12),
+                            marker != 0)) {
+                    U n = 0;
+                    if (!file) {
+                        n = 1;
+                        for (int k = 5; k >= 0; --k) {
+                            auto *v = freq[std::min(5u, len / 3)][n];
+                            U bit = coder.bit(65536 * (v[0] + 1) / (v[0] + v[1] + 2),
+                                              (marker - 1) >> k & 1);
+                            ++v[bit];
+                            n = 2 * n + bit;
+                        }
+                        n -= 64;
+                    }
+                    if (n)
+                        stop = i + n;
+                    else
+                        data[i] = a = 10;
+                }
             }
+            bool splitHere = i + 1 == stop;
+            if (out + 2 * splitHere >= originalSize)
+                return false;
             if constexpr (encoding) {
-                if (a != original[i])
+                if (dst[out] != a || (splitHere && (dst[out + 1] != '+' || dst[out + 2] != 10)))
                     return false;
-            } else
-                original[i] = a;
+                out += 1 + 2 * splitHere;
+            } else {
+                dst[out++] = a;
+                if (splitHere) {
+                    dst[out++] = '+';
+                    dst[out++] = 10;
+                }
+            }
             history = history * 256 + a;
-
-            if (a == 10) {
-                lines = lines * 256 + col;
+            if (a == 10 || splitHere) {
+                lines = lines * 256 + col + splitHere;
                 col = 0;
             } else
                 col++;
-            if (a == 10 || a == 32)
-                spaces++;
-            else
-                spaces = 0;
             position = (a == '.' || a == '?' || a == '!') ? 0 : position + 1;
         }
-        return true;
+        return out == originalSize;
     }
 };
 
@@ -1422,7 +1557,6 @@ static Breaks breaks;
 // The encoder starts with the source bytes, the decoder with a zeroed buffer.
 // Both follow the same schedule and the encoder checks the inverse transform.
 template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned char *data) {
-    Model &model = corpus_model;
     Geo geo;
     // These markers describe addresses in the original obj2 byte layout.
     // Resolve them only after the variable-width words are expanded.
@@ -1431,82 +1565,24 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
     unsigned char *loop[8];
     U depth = 0;
 
-    U iFile = 0;
+    // The file order is part of the format. The recurrent models start
+    // over at obj1. The history tables stay warm for the entire corpus.
     for (const auto &file : files) {
-        model.start_file(file.name);
-        if (!std::strncmp(file.name, "book", 4) || !std::strncmp(file.name, "paper", 5)) {
-            if (iFile >= 4)
-                return false;
-            if (!iFile) {
-                // Join words split at a printed line ending. Given the joined
-                // text, a long line is very likely to have a hidden break.
-                constexpr U size = 767389;
-                unsigned char *plain = data;
-                if constexpr (encoding) {
-                    static unsigned char temp[size];
-                    U used = 0;
-                    for (U j = 0; j < file.size; ++j) {
-                        if (j + 1 < file.size && data[j] == '+' && data[j + 1] == 10)
-                            ++j;
-                        else if (used < size)
-                            temp[used++] = data[j];
-                        else
-                            return false;
-                    }
-                    if (used != size)
-                        return false;
-                    plain = temp;
-                }
-                if (!breaks.process<encoding>(coder, plain, size, iFile++))
-                    return false;
-                U freq[128][2] = {}, pos = 0;
-                auto *src = breaks.text;
-                for (U j = 0; j < size;) {
-                    U end = j;
-                    while (end < size && src[end] != 10)
-                        ++end;
-                    U split = 0;
-                    if constexpr (encoding) {
-                        while (pos + split < file.size && data[pos + split] != 10 &&
-                               data[pos + split] != '+')
-                            ++split;
-                        if (pos + split == file.size || data[pos + split] == 10)
-                            split = 0;
-                        if (split >= 64)
-                            return false;
-                    }
-                    U n = 1;
-                    for (int k = 5; k >= 0; --k) {
-                        auto *v = freq[n + 64 * (end - j > 63)];
-                        U bit = coder.bit(65536 * (v[0] + 1) / (v[0] + v[1] + 2), split >> k & 1);
-                        ++v[bit];
-                        n = 2 * n + bit;
-                    }
-                    n -= 64;
-                    U count = n ? n : end - j + 1;
-                    if (j + count > size || pos + count + 2 * (n != 0) > file.size)
-                        return false;
-                    if constexpr (encoding) {
-                        if (std::memcmp(data + pos, src + j, count) || n != split)
-                            return false;
-                    } else {
-                        std::memcpy(data + pos, src + j, count);
-                    }
-                    j += count;
-                    pos += count;
-                    if (n) {
-                        data[pos++] = '+';
-                        data[pos++] = 10;
-                    }
-                }
-                if (pos != file.size)
-                    return false;
-            } else if (!breaks.process<encoding>(coder, data, file.size, iFile++))
+        int index = &file - files;
+        if (index == 10)
+            for (auto &net : model.net)
+                net.initialize();
+        model.fields = index >= 4 && index < 10;
+        model.pic = index == 13;
+        model.binary = index >= 10 && !model.pic;
+        if (index < 4) {
+            bool valid = breaks.process<encoding>(coder, data, file.size, index);
+            if (!valid)
                 return false;
             data += file.size;
             continue;
         }
-        if (!std::strcmp(file.name, "news")) {
+        if (index == 4) {
             // Replace each rnews byte count with an article boundary. The
             // Lines field only needs the error in the actual body line count.
             constexpr U size = 373828;
@@ -1579,11 +1655,14 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
                 int n = std::snprintf(b, 32, "#! rnews %u\n", end - j + m - 1);
                 if (out + n + m + end - j - 1 > file.size)
                     return false;
-                std::memcpy(data + out, b, n);
-                std::memcpy(data + out + n, s + j, k - j);
-                std::memcpy(data + out + n + k - j, a, m);
-                std::memcpy(data + out + n + k - j + m, s + k + 1, end - k - 1);
-                out += n + m + end - j - 1;
+                auto append = [&](const void *p, U n) {
+                    std::memcpy(data + out, p, n);
+                    out += n;
+                };
+                append(b, n);
+                append(s + j, k - j);
+                append(a, m);
+                append(s + k + 1, end - k - 1);
                 j = end;
             }
             if (out != file.size)
@@ -1597,15 +1676,40 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
         }
         // Visit the fax rows bottom-up while keeping the output in its
         // original top-down orientation.
-        const bool image = model.pic;
-        const bool seismic = std::strcmp(file.name, "geo") == 0;
-        const bool object = std::strcmp(file.name, "obj2") == 0;
+        const bool object = index == 11;
+
+        if constexpr (encoding) {
+            if (object) {
+                U entry = 26594;
+                for (U h = 39452, k = 2; k <= 14; ++k, h += 4 + data[h - 6] * 256 + data[h - 5]) {
+                    U rank = 0;
+                    for (U n = 0; n < data[h - 1]; ++n, entry += 8) {
+                        U d = data[entry] * 256 + data[entry + 1], total = 0;
+                        for (U j = 0; j < d; j += 2)
+                            total += (data[h + j] == 78 && data[h + j + 1] == 86);
+                        if (data[h + d] != 78 || data[h + d + 1] != 86 || data[entry + 5] != k ||
+                            total > 254)
+                            return false;
+                        tag[entry] = total - rank;
+                        rank = total + 1;
+                    }
+                }
+                if (entry != 29474)
+                    return false;
+            }
+        }
         for (unsigned offset = 0; offset < file.size;) {
-            if (image && offset % 216 == 0)
+            if (model.pic && offset % 216 == 0)
                 data += offset ? -432 : int(file.size) - 216;
             unsigned width = 1;
             U result;
             if (object) {
+
+                if (offset == 26594) {
+                    for (; offset < 29474; offset += 8, data += 8)
+                        tag[offset] = model.process(coder, tag[offset]);
+                    continue;
+                }
                 // The first 36,000 bytes include non-code data. Starting at
                 // that boundary, recognize paired loops and common branches.
                 // All replacement words are unused in the original file.
@@ -1718,38 +1822,36 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
                 }
                 if (file.size - offset < width)
                     return false;
-            } else if (seismic && Geo::sample(offset)) {
+            } else if (index == 12 && Geo::sample(offset)) {
                 if (file.size - offset < 4)
                     return false;
                 width = 4;
                 U raw = 0;
-                if constexpr (encoding)
+                if constexpr (encoding) {
                     for (unsigned j = 0; j < 4; ++j)
                         raw = raw * 256 + data[j];
+                }
                 result = geo.process(coder, raw);
             } else {
                 result = model.process(coder, encoding ? data[0] : 0);
             }
             for (unsigned j = width; j-- > 0;) {
-                unsigned char byte = result & 255;
                 if constexpr (encoding) {
-                    if (data[j] != byte)
+                    if (data[j] != (result & 255))
                         return false;
                 } else
-                    data[j] = byte;
+                    data[j] = result;
                 result >>= 8;
             }
             offset += width;
             data += width;
         }
-        if (image)
-            data += file.size - 216;
+
         if (object) {
             if (depth)
                 return false;
             unsigned char *p = data - file.size;
             U literalEnd = 0;
-            std::memset(previous, 0, sizeof previous);
             for (U i = 36000; i + 3 < file.size; i += 2) {
                 U a = p[i] & 15, b = tag[i];
                 if (b) {
@@ -1789,6 +1891,34 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
                 }
                 if (p[i] >> 4 == 6 && !p[i + 1])
                     previous[a] = i + 2 + p[i + 2] * 256 + p[i + 3];
+            }
+            U entry = 26594;
+            for (U h = 39452, k = 2; k <= 14; ++k, h += 4 + p[h - 6] * 256 + p[h - 5]) {
+                U rank = 0;
+                for (U n = 0; n < p[h - 1]; ++n, entry += 8) {
+                    rank = (rank + tag[entry]) & 255;
+                    U j = 0;
+                    for (U t = ++rank; t; j += 2) {
+                        if (h + j + 1 >= file.size)
+                            return false;
+                        t -= p[h + j] == 78 && p[h + j + 1] == 86;
+                    }
+                    j -= 2;
+                    unsigned char a[] = {(unsigned char)(j >> 8),
+                                         (unsigned char)(j),
+                                         63,
+                                         60,
+                                         0,
+                                         (unsigned char)(k),
+                                         169,
+                                         240};
+                    if constexpr (encoding) {
+                        if (std::memcmp(p + entry, a, 8))
+                            return false;
+                    } else {
+                        std::memcpy(p + entry, a, 8);
+                    }
+                }
             }
         }
     }

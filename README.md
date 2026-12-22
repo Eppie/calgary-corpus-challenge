@@ -1,172 +1,167 @@
 # Calgary self-extractor
 
-The verified `build/source.7z` archive is **559,835 bytes**, down
-315 bytes from `9c4bfc3`. Reaching strictly below 550,000 bytes
-requires another 9,836 bytes of savings.
+The challenge entry is **548,833 bytes** including the decoder. It restores
+all 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html) files,
+3,141,622 bytes in total. The previous commit `7729a8c` took 559,835 bytes.
 
-The archive contains `d.cpp`, a C++17 decoder, and `d`, its only input.
-Together they reconstruct the 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html)
-files, totaling 3,141,622 bytes.
+| Part of `build/source.7z` | Bytes |
+| --- | ---: |
+| Arithmetic-coded data `d`, stored verbatim | 539,457 |
+| C++17 decoder `d.cpp`, PPMd order 8 | 9,250 |
+| 7z headers | 126 |
+| **Complete archive** | **548,833** |
 
-## Extract the challenge entry
+Archive SHA-256 for the Linux build with p7zip 16.02 is
+`01c9f603ffe44fb6efa1a6d37751988a8e4f1df26916dd9887544afebe0900f8`.
+The uncompressed decoder is 22,927 bytes. The ZIP with the same two files
+takes 550,378 bytes.
 
-Run in a new directory with the archive one level above it. These commands
-target the instruction set of the Intel Core i7 M620. On Apple Silicon,
-omit `-march=westmere` and use Apple Clang. Either `bsdtar` or `7zz x` can
-unpack the archive.
+## Extract the entry
+
+Run in an empty directory with `source.7z` one level above it. On x86-64
+Linux with GCC, use these commands.
+
+```sh
+7z x ../source.7z
+g++ -std=c++17 -O3 -march=westmere -ffp-contract=off -fno-math-errno -fopenmp d.cpp -o restore
+OMP_STACKSIZE=2M OMP_PROC_BIND=spread ./restore d
+```
+
+The decoder takes exactly one file argument. It learns from the bytes
+it reconstructs. It checks input length and creates the 14 output files
+exclusively. Model updates depend on consistent rounding, so keep
+`-ffp-contract=off` and avoid fast math.
+
+On macOS, use `7zz x` or `bsdtar -xf` and compile with Apple Clang.
+Omitting OpenMP runs the independent predictors serially. The full
+test ran on Linux. This macOS command remains untested for this version.
 
 ```sh
 bsdtar -xf ../source.7z
-g++ -std=c++17 -O3 -march=westmere -ffp-contract=off -fno-math-errno d.cpp -o restore
+clang++ -std=c++17 -O3 -ffp-contract=off -fno-math-errno d.cpp -o restore
 ./restore d
 ```
 
-Keep `-ffp-contract=off` and avoid fast math. The encoder and decoder
-update their models from the same bytes, and differences in floating-point
-rounding can change the arithmetic coding interval. The decoder runs in
-one thread, checks the input length and creates output files exclusively.
+## Verification and limits
 
-## Challenge limits
+The [challenge rules](https://mattmahoney.net/dc/calgary.html) permit
+a C++ source program and its input in one 7z archive. The specified
+machine is a Core i7 M620 with 4 GB of memory and a six-hour time limit.
 
-The [challenge rules](https://mattmahoney.net/dc/calgary.html) allow a
-C++ program with a single input file. They specify six hours on a Core
-i7 M620 with 4 GB of memory. The 559,835-byte archive is 8,012 bytes
-smaller than the 567,847-byte entry listed on December 19, 2026.
+Rebuilding from the original files reproduced the archive byte for
+byte. With two OpenMP threads on two physical cores, `make test-bounded`
+restored all 14 files in **45m 52s** and used **3,364 MiB** of peak
+resident memory. Every file matched its original, and the combined
+SHA-256 matched the published value. The timer excludes compilation.
 
-On a Ryzen 9 7950X running Ubuntu under WSL2, the archived C++ decoder
-restored all 14 files byte for byte in **22 minutes 38 seconds**. The
-concatenated output in alphabetical order also matched the published
-SHA-256. Peak resident memory was 2,932,867,072 bytes. The test used
-a 3,500 MiB virtual memory limit and a six-hour timeout. The build
-targeted Westmere. Runtime on the judge's Core i7 M620 remains unmeasured.
+The Linux test used GCC 11.4 on a Ryzen 9 7950X under WSL2. The Westmere
+target restricts the instruction set. The actual time on a Core i7 M620
+remains unmeasured. The decoder's main allocations total about 3,431 MiB,
+including 1,024 MiB for the byte histories and 1,927.5 MiB for recurrent
+embeddings and their optimizer state.
 
-The four LSTMs use about 943 MB for their sparse embeddings and
-optimizer state. The history table takes 1,611 MB. The main allocations,
-including both of those tables, total about 3.0 GB. See
-[the experiment notes](EXPERIMENTS.md) for the memory and size tradeoffs.
+## Rebuild from the original corpus
 
-## Measured sizes
-
-| Contents | Format | Bytes |
-| --- | --- | ---: |
-| Decoder source and coded input | 7z, PPMd and store | 559,835 |
-| Decoder source and coded input | ZIP | 561,117 |
-| Linux x86-64 self-extractor | 7z, level 9 | 577,991 |
-| Linux x86-64 self-extractor | Unwrapped | 612,568 |
-
-The 7z entry contains 550,058 bytes of coded data, 9,651 bytes of
-compressed C++ and 126 bytes of headers. Its SHA-256 is
-`922fc61e732436e93b2921bac83e829a582e78a914acaaeb0d7d464d9eef35a2`.
-This hash identifies the Linux package built with GCC 11.4 and
-p7zip 16.02. Repacking on macOS produced identical files and total
-size with different archive metadata.
-
-## Build and verify
-
-To rebuild the challenge archive from the repository, use Make, a C++17
-compiler, Python 3, `unzip` and the [7-Zip command-line tool](https://www.7-zip.org/download.html)
-`7zz`. The Makefile accepts `build/7zz`, an installed `7zz`, or
-`SEVENZIP=/absolute/path/to/7zz`. Verification uses `bsdtar`, `cmp`
-and `shasum`. The native and multi-format tests also require ZPAQ.
+Use Make, C++17, Python 3, `unzip` and either `7zz` or `7z`. A local
+`build/7zz` takes precedence. To select a tool explicitly, pass
+`SEVENZIP=/absolute/path/to/7zz`. For a fresh Linux build with parallel
+encoding, run the following from the repository root.
 
 ```sh
 curl -fLO https://mattmahoney.net/dc/calgary.zip
 unzip -LL -n calgary.zip -d corpus
-make check-size
-make test-linux
+make CXX=g++ ENCODE_FLAGS="-march=native -fopenmp" check-size
+make unpack-source
+make CXX=g++ test-bounded
 ```
 
-- `make check-size` builds `build/source.7z` and enforces the previous
-  565,000-byte milestone as a regression check. The Python packager combines
-  `source_decoder.cpp` with the shared model, removes encoder-only
-  branches and shortens identifiers. 7z uses PPMd for the source and
-  stores the stream verbatim.
-- `make test-linux` requires Docker with `linux/amd64` support and the
-  `gcc:12.4` image. It unpacks the archive into an empty directory, mounts
-  only that directory, disables networking and swap, and sets a 3,500 MiB
-  memory limit. It compiles the decoder and runs it with a six-hour timeout.
-- `make source` also produces `build/source.zip` and `build/source.zpaq`.
-  `make test-source` checks all three formats contain the same two files
-  and compiles and runs the source from the 7z on the host.
-- `make` builds the native self-extractor `build/calgary`. `make test`
-  checks the 600,000-byte milestone for `build/entry.zpaq`, extracts it,
-  compares the executable with the build and runs it in an empty directory.
-  `make archives` also wraps the executable with ZIP, 7z and bzip2.
+Skip the first two commands if `corpus/` already contains the originals.
+For a serial build, including on macOS, use `make check-size` without
+the extra flags. Make does not track changes to compiler flags.
 
-All three extraction tests compare each file byte for byte with the
-original and check the published SHA-256 of the files concatenated in
-alphabetical order.
+- `make check-size` builds `build/source.7z` and requires fewer than
+  550,000 bytes. `make unpack-source` copies the exact archive members
+  to `build/entry/d.cpp` and `build/entry/d`.
+- `make test-bounded` compiles the packed decoder on x86-64 Linux,
+  runs it under a 3,500 MiB address space cap and a six-hour timeout,
+  and reports time and peak resident memory using GNU time.
+- `make test-source` runs a host build of the same decoder with no
+  resource limits. Use `DECODE_FLAGS=-fopenmp` with GCC for two threads.
+- `make test-linux` runs the check in a Linux x86-64 Docker container
+  with a 3,500 MiB memory limit, swap disabled and networking off.
+  The default image is `gcc:12.4`. Only the entry directory is mounted.
+- `make` builds a native self-extracting executable at `build/calgary`.
+  `make test` checks the earlier 600,000-byte ZPAQ target for that executable.
+  `make archives` compares native executable wrappers.
+- `make source` also creates ZIP and ZPAQ packages. `make test-wrappers`
+  checks that all three packages have identical contents. These two
+  targets and the native archive comparisons require ZPAQ.
 
-For faster encoding on Linux with GCC, use the following command on a
-fresh build. Make does not track changes to compiler flags.
+Each restore test runs in a fresh directory, compares every output with
+`cmp`, then uses `shasum` to check the published SHA-256 of all files in
+alphabetical order. The originals are only used for encoding and comparison.
 
-```sh
-make CXX=g++ ENCODE_FLAGS="-march=native -fopenmp" SEVENZIP=7z check-size
+## How the archive works
+
+The C++ codec performs the prediction, online training and 32-bit
+arithmetic coding. `source_archive.py` combines `source_decoder.cpp` with
+the shared `codec.hpp`, removes encoder branches, then shortens names in
+the standalone decoder. `decoder_names.json` records those substitutions.
+The packager checks the source digest before applying the table and the
+decoder digest afterwards. A changed translation unit skips the tuned
+names and can produce a larger package.
+
+The order in the Makefile is part of the format.
+
+```text
+book1 book2 paper1 paper2 news bib trans progc progp progl obj1 obj2 geo pic
 ```
 
-The encoder trains the four independent LSTMs in parallel and combines
-their predictions in a fixed order. The encode took 867 seconds on
-a Ryzen 9 7950X under WSL2 with other trials running. The source
-decoder in the archive stays single-threaded.
+- Up to 88 contexts track byte histories, words, character classes,
+  structural patterns and previous continuations. A two-way hash table
+  holds 15 prefixes per four-bit tree. Each prefix records two counts
+  and the last three bits. A match predictor follows repeated strings.
+  A byte trie interpolates predictions from suffixes up to order ten.
+- Five 512-unit LSTMs each use 14 sparse inputs and a different mapping
+  from contexts to embeddings. A coupled gate divides each cell update
+  between the previous state and the new candidate. Training uses
+  32-byte windows. At the start of `obj1` the LSTMs reset, while the
+  context histories survive. The archive contains no trained network weights.
+- Embeddings and their squared gradients use 16-bit storage. Arithmetic
+  uses 32-bit floats. The matrix updates accumulate gradients four rows
+  and eight columns at a time, visiting saved frames in reverse order.
+  Independent predictors run in parallel and their log odds are combined
+  in a fixed order.
+- For each bit, 32 logistic regressions combine the input features.
+  Another layer weights their predictions by recent context. Four
+  calibration tables correct the final log odds.
 
-## Model
+### File-specific models
 
-The codec implements its own predictors, online training and arithmetic
-coding. External archivers package the finished executable or the decoder
-source and its coded input. The networks learn from recovered bytes. The
-source includes all constants, including 26 fitted letter widths.
+- The books and papers retain their original text order. The language
+  model sees spaces in place of line endings and the joined words in
+  `book1`. A second pass predicts breaks at spaces or within words,
+  including 691 instances of `+` followed by a newline. The 91 fitted
+  character widths in `codec.hpp` can be reproduced with `fit_widths.cpp`.
+- `news` retains its article order. The decoder infers article lengths
+  from boundaries and restores line counts using a small correction.
+  News, bibliography and program files share field, delimiter, numeric
+  and bracket contexts.
+- In `obj2`, function offsets are recovered by counting entry instructions.
+  Unused word ranges stand in for common operands, branch targets,
+  paired loops and references to constants. Three LSTMs use instruction
+  contexts in the code section and two retain fixed byte strides.
+- Five recursive least-squares predictors model the floating-point
+  samples in `geo`. They adapt to signal strength and downweight
+  outliers. Their mixture weights depend on the probability assigned
+  to the recovered sample. The byte models handle the headers.
+- The fax image `pic` is coded bottom to top in 216-byte rows. The
+  decoder restores each row in its original position. The bit models
+  use the previous twelve rows and distinguish the two columns at
+  pixel 820. A patch predictor examines up to 9,000 earlier candidates.
+  Six neural networks with two 192-unit hidden layers learn from each
+  selected pixel and four replayed examples. The byte trie and LSTMs
+  skip the image.
 
-The Makefile's `pack_order` groups similar files together. Both passes
-use the same floating-point operations and inclusive 32-bit arithmetic
-coding interval.
-
-- Up to 88 contexts track byte sequences, words, character classes,
-  structural patterns and previous continuations. Each four-bit tree
-  stores counts and the last three outcomes. A two-way hash table
-  retains frequently used histories.
-- A byte trie predicts by partial matching with exclusion. A separate
-  match model follows repeated strings.
-- Four 224-unit LSTMs use different seeds, hash mappings and sets of
-  14 sparse context embeddings. Each model trains in windows of 16 bytes
-  and supplies conditional bit probabilities through a binary tree over
-  256 output scores. The mixer receives the average log odds converted
-  back to a probability. Only the LSTMs reset at the start of `obj1`.
-- The embedding weights and squared gradients use 16-bit storage. The
-  network performs arithmetic in 32-bit floats. Eight independent sums
-  in each dot product let compilers vectorize while preserving a fixed
-  reduction order.
-- Thirty-two logistic regressions combine the signals per bit. Updates
-  scale with feature energy and the recent squared error of each expert.
-  The second layer adapts to bit prefixes, byte histories, character
-  classes and words.
-
-### File-specific predictions
-
-- The books and papers share a symbol for spaces and newlines. After
-  decoding the normalized text, a separate model recovers the breaks
-  from column position, upcoming word length and nearby characters. For
-  `book1` it estimates how much space each letter takes on the line.
-  A separate model restores 691 plus signs and their following newlines
-  after the language model has read the joined text.
-- News, bibliography and program files use header, number, delimiter
-  and bracket contexts. Each `news` article gets a boundary marker
-  between it and the next article. The decoder derives the byte count
-  from those boundaries and restores the line count using a correction.
-- Object files use 16-bit instruction and operand histories. Two common
-  opcode/operand pairs in `obj2` fit in unused word ranges. After the
-  first 36,000 bytes, the decoder can also restore paired loop offsets,
-  common branch targets and references to strings and numeric constants.
-  The predictors compensate for the odd number of bytes removed from
-  `news` so that the object files retain their instruction alignment.
-- Five recursive least-squares predictors estimate the next `geo`
-  sample. The decoder adjusts their weights using the probability each
-  assigned to the recovered value. Headers go through the byte models.
-- The `pic` model visits the 216-byte fax rows from bottom to top. It
-  keeps separate histories on either side of the gutter at pixel 820.
-  Six strip widths capture up to twelve preceding rows. A second
-  predictor searches up to 9,000 similar patches in decoded pixels,
-  weighting their votes by distance. The decoder restores every pixel
-  in its original position. The byte trie and text LSTMs skip this file.
-  Four additional neural networks each use two hidden layers of 192
-  units. For each selected pixel they learn from the decoded bit and
-  four examples sampled with replacement from the page so far.
+[Experiment notes](EXPERIMENTS.md) give the per-file costs, comparisons
+and tradeoffs behind these choices.
