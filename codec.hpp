@@ -293,12 +293,16 @@ struct RNN {
     static_assert(sizeof(float) == 4 && sizeof(U) == 4);
     // Hidden width, three gate vectors, backpropagation window and number of
     // input embeddings. Both passes reduce in blocks of eight floats.
-    static constexpr int H = 512, K = 3 * H, T = 32, Q = 14;
+    static constexpr int H = 512, K = 3 * H, T = 48, Q = 14;
     static constexpr U rowCount = (1u << 16) + 256;
     struct Frame {
         U ids[Q];
-        float x[K], h[H], c[H], err[256];
+        float x[K], h[H], c[H], err[256], d[K];
     } f[T + 1];
+    // The object files train on the last 16 bytes after every 8 with
+    // slower matrix steps. Text trains on the last 48 bytes after every 16.
+    int window = T, stride = 16;
+    float slow = .7f;
     // Store the high half of a binary32 value with rounding. Access the
     // bit pattern through memcpy so the same code works on GCC and Clang.
     struct BFloat16 {
@@ -331,12 +335,12 @@ struct RNN {
         float w[Size], m[Size], v[Size];
         // Accumulate one row in reverse time order, then apply it.
         // No full gradient matrix has to cross the cache on each step.
-        void step(const Frame *f) {
+        void step(const Frame *f, int window, float slow) {
             constexpr int S = Size / H;
             for (int y = 0; y < H; y++) {
                 alignas(64) float g[S] = {};
-                for (int n = T; n > 0; --n) {
-                    const float *e = S == K ? f[n].x : f[n].err;
+                for (int n = window; n > 0; --n) {
+                    const float *e = S == K ? f[n].d : f[n].err;
                     float h = f[n - (S == K)].h[y];
                     for (int j = 0; j < S; j++)
                         g[j] += h * e[j];
@@ -346,7 +350,7 @@ struct RNN {
                     float a = std::clamp(g[j], -5.f, 5.f);
                     m[i] += .5f * (a - m[i]);
                     v[i] += .00025f * (a * a - v[i]);
-                    w[i] += (S == K ? .001f : .00175f) * (m[i] + .5f * (a - m[i])) /
+                    w[i] += slow * (S == K ? .001f : .00175f) * (m[i] + .5f * (a - m[i])) /
                             std::sqrt(v[i] + .00001f);
                 }
             }
@@ -449,15 +453,15 @@ struct RNN {
     }
     // Accumulate gradients backwards through a window only after decoding
     // its final target. Carry the hidden and cell states to the next window.
-    void update(U target, const float *final) {
+    void update(U target, const float *coded) {
         f[t].err[target] += 1;
         // For text, move half of each tree node's error toward the error
         // of the probability that was actually coded for that bit. The
         // network then also learns what the other models still miss.
-        for (U node = 1, s = 8; final && s--;) {
+        for (U node = 1, s = 8; coded && s--;) {
             U bit = target >> s & 1;
             float q = pred[node * 2 + 1] / pred[node];
-            float delta = .5f * ((bit - final[7 - s]) - (bit - q));
+            float delta = .5f * ((bit - coded[7 - s]) - (bit - q));
             for (U side = 0; side < 2; side++) {
                 U child = node * 2 + side;
                 float g = (side ? delta : -delta) / (pred[child] + 1e-30f);
@@ -466,12 +470,13 @@ struct RNN {
             }
             node = node * 2 + bit;
         }
-        if (t < T)
+        if (t < window)
             return;
-        float dh[H] = {}, dc[H] = {}, d[K];
-        for (int m = T; m >= 1; --m) {
+        float dh[H] = {}, dc[H] = {};
+        for (int m = window; m >= 1; --m) {
             auto &a = f[m - 1];
             auto &b = f[m];
+            float *d = b.d;
             for (int j = 0; j < H; ++j)
                 dh[j] += back<W>(nullptr, o.w + j * W, 0, b.err);
             for (int j = 0; j < H; ++j) {
@@ -487,14 +492,15 @@ struct RNN {
                 dh[j] = back<K>(nullptr, r.w + j * K, 0, d);
             for (int i = 0; i < Q; ++i)
                 rows[b.ids[i]].step(d, i == 0 ? .17f : .07f);
-            // This frame no longer needs its gate activations.
-            // Keep their derivatives here until the matrix update.
-            std::memcpy(b.x, d, sizeof d);
         }
-        r.step(f);
-        o.step(f);
-        f[0] = f[T];
-        t = 0;
+        r.step(f, window, slow);
+        o.step(f, window, slow);
+        // Keep the newest frames for the next update. Their own targets
+        // are already learned, so only later errors flow through them.
+        t = window - stride;
+        std::memmove((void *)f, (void *)(f + stride), sizeof(Frame) * (t + 1));
+        for (int n = 1; n <= t; n++)
+            std::memset(f[n].err, 0, sizeof f[n].err);
     }
 };
 
@@ -544,14 +550,12 @@ struct Model {
     RNN net[networks] = {1962, 3188, 8705, 5748};
     U target = 0;
     // Coded probability of a one for each bit of the previous byte.
-    float final[8] = {};
+    float coded[8] = {};
     Ppm ppm;
     static constexpr U slots = 1u << 22;
     static constexpr U mask = slots - 1;
     // Allocate the main history table separately from the model.
     Bucket *table = new Bucket[1u << 25]();
-    Mixer mixers[146000 + (8 << 14)];
-    float acc[146000 + (8 << 14)];
     // Each run map remembers the last byte that followed a context and
     // how many times in a row it has done so.
     struct Run {
@@ -559,8 +563,11 @@ struct Model {
         unsigned char byte, count;
     } runs[1 << 20];
     State runState[16][32][8];
-    float mix2[3072][M], mix5[32768][M], mix6[65536][M];
-    float mix3[4096][M], mix4[4096][M];
+    float mix2[3072][M];
+    Mixer mixers[146000 + (8 << 14)];
+    float acc[146000 + (8 << 14)];
+    float mix5[32768][M], mix6[65536][M];
+    float mix3[4096][M], mix4[4096][M], mix7[8][65536][M];
     State st[N][2048];
     float logs[256], odds[4097], sigmoid[8193];
 
@@ -643,15 +650,20 @@ struct Model {
     // Train on each nonblank neighborhood, then replay earlier examples.
     // The decoder can recover every input from the rolling pixel windows.
     struct Fax {
-        static constexpr int H = 192, Np = 205;
+        static constexpr int H = 192, Np = 256;
         using Vec = float[H];
         Vec w[Np], v[H], c, h, o;
         float a[Np], z;
         U seed;
+        int l, r, e, n;
+        bool drop = false;
         U random() { return seed = seed * 1664525 + 1013904223; }
-        Fax(U s) : seed(s) {
-            for (auto &row : w)
-                for (float &x : row)
+        // Each network has its own window: e pixels to the left, a bias,
+        // columns -l..r on t preceding rows, and 16 local ink counts.
+        Fax(U s, int l, int r, int t, int e)
+            : seed(s), l(l), r(r), e(e), n(e + 17 + (l + r + 1) * t) {
+            for (int k = 0; k < n; k++)
+                for (float &x : w[k])
                     x = noise();
             for (auto &row : v)
                 for (float &x : row)
@@ -661,20 +673,22 @@ struct Model {
         }
         float noise() { return float(random() >> 8) * 1.1e-8f - .092f; }
         // Non-ink and ink take values -0.5 and 1. The local ink counts
-        // use the decoded bits directly.
-        // Inputs are eight pixels to the left, a bias, a 15 x 12
-        // rectangle in preceding rows, and 16 local ink counts.
+        // use the decoded bits directly. Early replays hide a tenth of
+        // the pixels.
         float forward(const U *p) {
             std::memset(h, 0, sizeof h);
-            for (int k = 0; k < Np; k++) {
+            for (int k = 0; k < n; k++) {
                 float x;
-                if (k >= 189)
-                    x = __builtin_popcount(p[-(k - 189) * 1728 + (k == 189 ? -1 : 14)]) * .08f;
+                int j = k - e - 1, m = n - 16;
+                if (k >= m)
+                    x = __builtin_popcount(p[(m - k) * 1728 + (k == m ? -1 : 14)]) * .08f;
                 else {
-                    int d = k < 8    ? -1 - k
-                            : k == 8 ? 0
-                                     : -1728 * (1 + (k - 9) / 15) + 7 - (k - 9) % 15;
+                    int d = j < -1  ? -1 - k
+                            : j < 0 ? 0
+                                    : r - j % (l + r + 1) - 1728 * (1 + j / (l + r + 1));
                     x = (!d || (p[d] & 1)) ? 1.f : -.5f;
+                    if (drop && d && random() >> 8 < 1677722)
+                        x = 0;
                 }
                 a[k] = x;
                 if (x)
@@ -707,12 +721,12 @@ struct Model {
                 float u = h[k] ? RNN::back<H>(v[k], v[k], rate * h[k], g) : 0;
                 d[k] = h[k] < 5 ? rate * u : 0;
             }
-            for (int k = 0; k < Np; k++)
+            for (int k = 0; k < n; k++)
                 if (a[k])
                     for (int j = 0; j < H; j++)
                         w[k][j] += a[k] * d[j];
         }
-    } fax[6] = {72, 99, 600, 643, 124, 817};
+    } fax[12] = {{72, 7, 7, 12, 8}, {99, 10, 5, 14, 6}, {600, 5, 10, 10, 12}, {643, 9, 9, 8, 16}, {124, 4, 4, 20, 4}, {817, 12, 3, 12, 10}, {686, 3, 12, 12, 3}, {357, 6, 6, 16, 6}, {1072, 8, 8, 10, 24}, {1099, 11, 11, 6, 12}, {1600, 7, 4, 18, 8}, {1643, 5, 5, 14, 20}};
     // There are 845,609 nonblank neighborhoods in this page.
     U pool[900000], used = 0;
     void patch(float *x, U near) {
@@ -729,9 +743,9 @@ struct Model {
             return;
         pool[used++] = now;
         float sum = 0;
-        for (auto &f : fax)
-            sum += f.forward(bits + now);
-        sum /= 6;
+        for (int q = 0; q < 12; q++)
+            sum += x[q] = 2 * fax[q].forward(bits + now);
+        sum /= 24;
         x[D - 8] = std::clamp(sum, -9.f, 9.f) * 6.f;
         x[D - 7] = (squash(sum) - .5f) * 4;
         float v[2] = {};
@@ -1198,7 +1212,7 @@ struct Model {
             for (U k = 0; k < networks; k++) {
                 auto &model = net[k];
                 if (model.t)
-                    model.update(target, binary ? nullptr : final);
+                    model.update(target, binary ? nullptr : coded);
                 model.forward(binary && !(13 >> k & 1) ? alternate : ctx, k);
             }
         }
@@ -1312,7 +1326,7 @@ struct Model {
                         continue;
                     const auto &history = rows[j]->tree[pic && j >= 12 ? 0 : path - 1];
                     int l = history.n(0), r = history.n(1);
-                    if (!(l | r))
+                    if (!(l | r) || (pic && j < 3))
                         continue;
                     if (j < 10)
                         order = j;
@@ -1429,8 +1443,9 @@ struct Model {
                 // Eight more experts follow punctuation, the match byte,
                 // column, previous word, line start, sentence and keyword.
                 const int Mr = text ? M : 32;
+                U keys[8] = {};
                 if (text) {
-                    U keys[8] = {(punct & 255) * 256 + prefix,
+                    U k2[8] = {(punct & 255) * 256 + prefix,
                                  length ? 32768 + ((remap(buffer[match & mask]) * 256 + prefix) & 32767)
                                         : prefix,
                                  (std::min(63u, line) * 4 + std::min(3u, wlen)) * 256 + prefix,
@@ -1439,8 +1454,10 @@ struct Model {
                                  (hash(punct & 65535) & 8191) * 8 + s,
                                  ((quote * 2 + sent) * 2 + capw) * 256 + prefix,
                                  (hash(keyw) & 255) * 256 + prefix};
-                    for (int j = 0; j < 8; j++)
+                    for (int j = 0; j < 8; j++) {
+                        keys[j] = k2[j];
                         id[32 + j] = 146000 + (j << 14) + (hash(keys[j] + 99) & ((1 << 14) - 1));
+                    }
                 }
                 float *blend = mix2[order * 64 + m * 8 + s + (binary ? 1024 : pic ? 2048 : 0)];
                 // Combine experts for this prefix, byte history and word state.
@@ -1451,10 +1468,14 @@ struct Model {
                 float boost = (pic ? x[D - 8] * .25f : x[D - 16] * .5f);
                 if (!pic)
                     x[D - 16] = boost * 3.0f;
-                float z[M], sum = 0;
+                float z[M], weight[M], sum = 0;
                 for (int j = 0; j < Mr; ++j) {
-                    z[j] = std::clamp(mixers[id[j]].dot(x) + boost * .4f, -12.f, 12.f);
-                    sum += (blend[j] + b2[j] + b3[j] + b4[j] + b5[j]) * z[j];
+                    z[j] = std::clamp(mixers[id[j]].dot(x) + boost * (pic ? .4f : .2f), -12.f, 12.f);
+                    weight[j] = blend[j] + b2[j] + b3[j] + b4[j] + b5[j];
+                    if (text)
+                        for (int k = 0; k < 8; k++)
+                            weight[j] += mix7[k][keys[k]][j];
+                    sum += weight[j] * z[j];
                 }
                 // Scale updates by feature energy and each mixer's
                 // exponentially decayed sum of squared prediction errors.
@@ -1482,7 +1503,7 @@ struct Model {
                     score += v[0] * (1 - frac) + v[1] * frac;
                 }
                 float adjusted = pic ? p : squash(score);
-                final[7 - s] = adjusted;
+                coded[7 - s] = adjusted;
                 unsigned p0 = std::clamp(int((1 - adjusted) * 65536 + .5f), 1, 65535);
                 unsigned bit = coder.bit(p0, (input >> s) & 1);
 
@@ -1495,19 +1516,22 @@ struct Model {
 #pragma omp parallel for num_threads(2)
 #endif
                         for (auto &f : fax) {
-                            float lr = .003f / (1 + used * .0000035f);
+                            float lr = .005f / (1 + used * .0000035f);
                             f.train(bit, lr, *this);
-                            for (int k = 0; k < 4; k++) {
+                            // Replay more while the page is new.
+                            f.drop = used < 300000;
+                            for (int k = 4 + int(32 * std::exp((1. - used) / 2e5) + .5); k--;) {
                                 U at = pool[(std::uint64_t(f.random()) * used) >> 32];
                                 f.forward(bits + at);
                                 f.train(bits[at], lr, *this);
                             }
+                            f.drop = false;
                         }
                     }
                     now++;
                 }
                 float correction =
-                    .00045f * (bit - adjusted) / (1.f / 256 + adjusted * (1 - adjusted));
+                    (binary ? .0009f : .00045f) * (bit - adjusted) / (1.f / 256 + adjusted * (1 - adjusted));
                 for (auto v : bins) {
                     v[0] += correction * (1 - frac);
                     v[1] += correction * frac;
@@ -1517,15 +1541,15 @@ struct Model {
                     // Combine each expert's own error with the gradient
                     // of the final prediction through its mixing weight.
                     float local = (bit - squash(z[j]));
-                    float joint = (bit - p) * (blend[j] + b2[j] + b3[j] + b4[j] + b5[j]);
+                    float joint = (bit - p) * weight[j];
                     float &err = acc[id[j]];
                     err = err * (pic            ? .99975f
-                                 : binary       ? .998f
+                                 : binary       ? .9995f
                                  : pos < 767389 ? .99995f
                                                 : .9995f) +
                           local * local;
                     float multiplier =
-                        scale / std::sqrt((pic ? 1.f : .15f) + err * (binary ? .015f : .06f));
+                        scale / std::sqrt((pic ? 1.f : binary ? .3f : .15f) + err * (binary ? .015f : .06f));
                     mixers[id[j]].train(
                         x, multiplier *
                                (local * (binary   ? .001f
@@ -1544,6 +1568,9 @@ struct Model {
                     b3[j] += delta;
                     b4[j] += delta;
                     b5[j] += delta;
+                    if (text)
+                        for (int k = 0; k < 8; k++)
+                            mix7[k][keys[k]][j] += delta;
                 }
                 for (int k = 0; k < 16; k++)
                     if (votes[k]) {
@@ -1556,7 +1583,7 @@ struct Model {
                         rows[j]->tree[pic && j >= 12 ? 0 : path - 1].update(bit);
                     if (states[j]) {
                         State &v = *states[j];
-                        v.age = std::min(v.age + 1, 400);
+                        v.age = std::min(v.age + 1, binary || pic ? 400 : 200);
                         v.p += (bit - v.p) / (v.age + 4);
                     }
                 }
@@ -1869,11 +1896,18 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
     for (const auto &file : files) {
         int index = &file - files;
         if (index == 10)
-            for (auto &net : model.net)
+            for (auto &net : model.net) {
                 net.initialize();
+                net.window = 16;
+                net.stride = 8;
+                net.slow = .7f;
+            }
         model.fields = index >= 4 && index < 10;
         model.pic = index == 13;
         model.binary = index >= 10 && !model.pic;
+        // Mixers trained on text and code only slow the image down.
+        if (model.pic)
+            std::memset(model.mixers, 0, (char *)model.st - (char *)model.mixers);
         model.geoFile = index == 12;
         if (index < 4) {
             bool valid = breaks.process<encoding>(coder, data, file.size, index);
