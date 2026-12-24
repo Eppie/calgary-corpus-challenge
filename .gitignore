@@ -2,3 +2,4 @@
 /corpus/
 /calgary.zip
 .DS_Store
+__pycache__/
