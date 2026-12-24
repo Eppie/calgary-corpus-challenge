@@ -1,8 +1,8 @@
 # Calgary self-extractor
 
-The challenge entry is **542,581 bytes** including the decoder. It restores
+The challenge entry is **542,159 bytes** including the decoder. It restores
 all 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html) files,
-3,141,622 bytes in total. The entry at `628a36f` took 544,737 bytes, the one at `235c872` 546,357,
+3,141,622 bytes in total. The entry at `c083a59` took 542,581 bytes, the one at `628a36f` 544,737, the one at `235c872` 546,357,
 the one at `1de0577` 548,985 and
 the one at `7729a8c` took 559,835 bytes.
 
@@ -16,8 +16,10 @@ row contexts for the `obj2` font and the `geo` headers saved another
 with early replay, text networks that train on the last 48 bytes after
 every 16, object-file networks that train on the last 16 after every 8,
 and more final-layer weight sets for text saved 2,519 bytes of data for
-363 bytes of decoder. The bounded restore took 1h 31m on a loaded
-machine with a peak resident size of 3,388 MiB. Extraction time
+363 bytes of decoder. Four more `obj2` instruction contexts, a finer
+run-map confidence state and two retuned mixer steps for text saved 551
+bytes of data for 129 bytes of decoder. The bounded restore took 2h 08m
+on a loaded machine with a peak resident size of 3,390 MiB. Extraction time
 and memory have not been remeasured on an idle machine. The timings
 below are for `1de0577`.
 
@@ -28,14 +30,14 @@ fell by about 396 MiB.
 
 | Part of `build/source.7z` | Bytes |
 | --- | ---: |
-| Arithmetic-coded data `d`, stored verbatim | 531,579 |
-| C++17 decoder `d.cpp`, PPMd order 8 | 10,876 |
+| Arithmetic-coded data `d`, stored verbatim | 531,028 |
+| C++17 decoder `d.cpp`, PPMd order 8 | 11,005 |
 | 7z headers | 126 |
-| **Complete archive** | **542,581** |
+| **Complete archive** | **542,159** |
 
 Archive SHA-256 for the Linux build with p7zip 16.02 is
-`ad4890185fe678a25cb270de83b19838b6f433dbc33d3bbc826f2d3a0926951a`.
-The uncompressed decoder is 27,612 bytes.
+`40b65800ab0c662174aadc79adc83819fe7aaee59f54a5af709dde3e0a8686ac`.
+The uncompressed decoder is 27,761 bytes.
 
 ## Extract the entry
 

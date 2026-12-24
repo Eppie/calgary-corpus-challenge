@@ -559,10 +559,10 @@ struct Model {
     // Each run map remembers the last byte that followed a context and
     // how many times in a row it has done so.
     struct Run {
-        std::uint16_t tag;
-        unsigned char byte, count;
+        std::uint16_t tag, time;
+        unsigned char byte, count, old;
     } runs[1 << 20];
-    State runState[16][32][8];
+    State runState[16][512][8];
     float mix2[3072][M];
     Mixer mixers[146000 + (8 << 14)];
     float acc[146000 + (8 << 14)];
@@ -1183,17 +1183,18 @@ struct Model {
             for (int i = 0; i < 42; i++)
                 ctx[14 + i] = tmp[i] * 257 + key + nkd * 0x3d4d51cb;
             U lv = lastv[nkd], lv2 = lastv2[nkd], opm = 0xf1c0;
-            U more[][2] = {{2, lv},
-                           {6, (2 * lv - lv2) & 65535},
-                           {4, lv * 65536 + lv2},
-                           {26, hash(hash(hash(hash(prior * 65536 + prior2) + prior3) + prior4) + prior5) + prior6},
-                           {35, hash((prior & opm) * 65536 + (prior2 & opm)) + (prior3 & opm) * 65536 + (prior4 & opm)},
-                           {17, lastv[13]}};
-            int slot = 56;
-            for (auto &c : more) {
-                ctx[slot] = (hash(c[1] + nkd * 0x2545f491 + c[0] * 0x9e3779b1) + key) * 257 + 77;
-                slot += slot == 60 ? 3 : 1;
-            }
+            U more[][3] = {{56, 2, lv},
+                           {57, 6, (2 * lv - lv2) & 65535},
+                           {58, 4, lv * 65536 + lv2},
+                           {59, 26, hash(hash(hash(hash(prior * 65536 + prior2) + prior3) + prior4) + prior5) + prior6},
+                           {60, 35, hash((prior & opm) * 65536 + (prior2 & opm)) + (prior3 & opm) * 65536 + (prior4 & opm)},
+                           {63, 17, lastv[13]},
+                           {62, 34, (prior & opm) * 65536 + (prior2 & opm)},
+                           {68, 21, lastv[1]},
+                           {71, 3, lv * 65536 + prior},
+                           {76, 33, hash(prior * 65536 + prior3) + prior5}};
+            for (auto &c : more)
+                ctx[c[0]] = (hash(c[2] + nkd * 0x2545f491 + c[1] * 0x9e3779b1) + key) * 257 + 77;
         }
         if (geoFile || (pos >= 2296805 && pos < 2299541)) {
             // The bitmap font has 144-byte rows and geo has 200-byte headers.
@@ -1285,7 +1286,7 @@ struct Model {
                 known[k] = run[k]->tag == (key >> 16) && run[k]->count;
                 if (run[k]->tag != (key >> 16)) {
                     run[k]->tag = key >> 16;
-                    run[k]->count = 0;
+                    run[k]->count = run[k]->old = 0;
                 }
             }
             auto rb = [&](int k) -> U { return known[k] ? run[k]->byte : 256u; };
@@ -1347,7 +1348,12 @@ struct Model {
                         U rb = run[k]->byte;
                         if (!known[k] || ((rb | 256) >> (s + 1)) != prefix)
                             continue;
-                        State &v = runState[k][std::min<U>(31, run[k]->count)][s];
+                        // Also split by the time since the context was seen
+                        // and the length of the run that this one replaced.
+                        U d = ((pos >> 6) - run[k]->time) & 65535, o = run[k]->old;
+                        State &v = runState[k][std::min<U>(31, run[k]->count) +
+                                               32 * ((d > 3) + (d > 31) + (d > 255)) * 4 +
+                                               32 * ((o > 0) + (o > 1) + (o > 3))][s];
                         votes[k] = &v;
                         if (!v.age)
                             v.p = 1 - .5f / (run[k]->count + 1);
@@ -1484,7 +1490,7 @@ struct Model {
                     norm += x[k] * x[k];
                 float scale = std::sqrt(
                     (pic ? 200.f : 800.f) /
-                    (norm + (binary ? 30.f : (pos < 767389 || fields || pic ? 120.f : 300.f))));
+                    (norm + (binary ? 30.f : pic ? 120.f : pos < 767389 || fields ? 180.f : 450.f)));
                 float p = squash(sum);
                 // Fit small corrections to the final log odds. Neighboring
                 // bins share an observation in proportion to its position.
@@ -1561,8 +1567,8 @@ struct Model {
                     float delta = z[j] * (bit - p) *
                                   (pic            ? .000025f
                                    : binary       ? .0001f
-                                   : pos < 767389 ? .00003f
-                                                  : .00005f);
+                                   : pos < 767389 ? .000015f
+                                                  : .000025f);
                     blend[j] += delta;
                     b2[j] += delta;
                     b3[j] += delta;
@@ -1575,7 +1581,7 @@ struct Model {
                 for (int k = 0; k < 16; k++)
                     if (votes[k]) {
                         State &v = *votes[k];
-                        v.age = std::min(v.age + 1, 400);
+                        v.age = std::min(v.age + 1, 200);
                         v.p += ((bit == ((run[k]->byte >> s) & 1)) - v.p) / (v.age + 1.5f);
                     }
                 for (int j = 0; j < N; ++j) {
@@ -1596,9 +1602,11 @@ struct Model {
         U byte = prefix - 256;
         if (text)
             for (auto r : run) {
+                r->time = pos >> 6;
                 if (r->count && r->byte == byte)
                     r->count += r->count < 255;
                 else {
+                    r->old = r->count;
                     r->byte = byte;
                     r->count = 1;
                 }
