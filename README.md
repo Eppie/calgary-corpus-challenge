@@ -1,8 +1,15 @@
 # Calgary self-extractor
 
-The challenge entry is **548,985 bytes** including the decoder. It restores
+The challenge entry is **546,357 bytes** including the decoder. It restores
 all 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html) files,
-3,141,622 bytes in total. The entry at `7729a8c` took 559,835 bytes.
+3,141,622 bytes in total. The entry at `1de0577` took 548,985 bytes and
+the one at `7729a8c` took 559,835 bytes.
+
+Run maps, 14 more contexts and 8 more mixer sets for the text files,
+and a network loss that also follows the error of the coded probability,
+saved 3,294 bytes of data for 666 more bytes of decoder. Extraction time
+and memory have not been remeasured on an idle machine. The timings
+below are for `1de0577`.
 
 The five-network version at `fdec76c` takes 548,833 bytes. Using four
 networks added 152 bytes to the archive and reduced extraction time
@@ -11,15 +18,14 @@ fell by about 396 MiB.
 
 | Part of `build/source.7z` | Bytes |
 | --- | ---: |
-| Arithmetic-coded data `d`, stored verbatim | 539,675 |
-| C++17 decoder `d.cpp`, PPMd order 8 | 9,184 |
+| Arithmetic-coded data `d`, stored verbatim | 536,381 |
+| C++17 decoder `d.cpp`, PPMd order 8 | 9,850 |
 | 7z headers | 126 |
-| **Complete archive** | **548,985** |
+| **Complete archive** | **546,357** |
 
 Archive SHA-256 for the Linux build with p7zip 16.02 is
-`b64a12ccdaa12ee198ed4610d95bea975c4da6eefd9b74d2466cb8f68dc06045`.
-The uncompressed decoder is 22,754 bytes. The ZIP with the same two files
-takes 550,513 bytes.
+`fe381226f7b5eca21e9fcad21fa48c381ceee372ceb00a070066b055190a40ff`.
+The uncompressed decoder is 25,030 bytes.
 
 ## Extract the entry
 

@@ -58,9 +58,10 @@ struct Bucket {
     std::uint16_t tag;
     Counts tree[15];
 };
-constexpr int N = 88, D = N * 4 + 16, M = 32;
+constexpr int N = 102, D = N * 4 + 48, M = 40;
 // N bit histories contribute four features each. The last 16 slots
 // include byte predictions, match strength and context metadata.
+// The 32 slots before them hold two features for each run map.
 // M logistic regressions run per bit. Pad each row for SIMD loads.
 // Use eight independent accumulators so compilers can vectorize the
 // inner loops without reassociating sums. The reduction order is fixed.
@@ -448,8 +449,23 @@ struct RNN {
     }
     // Accumulate gradients backwards through a window only after decoding
     // its final target. Carry the hidden and cell states to the next window.
-    void update(U target) {
+    void update(U target, const float *final) {
         f[t].err[target] += 1;
+        // For text, move half of each tree node's error toward the error
+        // of the probability that was actually coded for that bit. The
+        // network then also learns what the other models still miss.
+        for (U node = 1, s = 8; final && s--;) {
+            U bit = target >> s & 1;
+            float q = pred[node * 2 + 1] / pred[node];
+            float delta = .5f * ((bit - final[7 - s]) - (bit - q));
+            for (U side = 0; side < 2; side++) {
+                U child = node * 2 + side;
+                float g = (side ? delta : -delta) / (pred[child] + 1e-30f);
+                for (U j = child << s; j < (child + 1) << s; j++)
+                    f[t].err[j - 256] += g * pred[j];
+            }
+            node = node * 2 + bit;
+        }
         if (t < T)
             return;
         float dh[H] = {}, dc[H] = {}, d[K];
@@ -486,13 +502,22 @@ struct Model {
     static constexpr U networks = 4;
     RNN net[networks] = {1962, 3188, 8705, 5748};
     U target = 0;
+    // Coded probability of a one for each bit of the previous byte.
+    float final[8] = {};
     Ppm ppm;
     static constexpr U slots = 1u << 22;
     static constexpr U mask = slots - 1;
     // Allocate the main history table separately from the model.
     Bucket *table = new Bucket[1u << 25]();
-    Mixer mixers[146000];
-    float acc[146000];
+    Mixer mixers[146000 + (8 << 14)];
+    float acc[146000 + (8 << 14)];
+    // Each run map remembers the last byte that followed a context and
+    // how many times in a row it has done so.
+    struct Run {
+        std::uint16_t tag;
+        unsigned char byte, count;
+    } runs[1 << 20];
+    State runState[16][32][8];
     float mix2[3072][M], mix5[32768][M], mix6[65536][M];
     float mix3[4096][M], mix4[4096][M];
     State st[N][2048];
@@ -521,7 +546,7 @@ struct Model {
             sigmoid[i] = 1. / (1. + std::exp((4096 - i) / 320.));
         for (auto &row : mix2)
             for (float &w : row)
-                w = 1.f / M;
+                w = 1.f / 32;
     }
     static U hash(U k) {
         k ^= k >> 16;
@@ -725,7 +750,65 @@ struct Model {
     U tokens = 0, prevword = 0, type = 0, types = 0;
     U prev2line = 0, last4 = 0, last5 = 0, last6 = 0, spaced = 0, letters = 0, history2 = 0;
     U after[65536], seen[65536], salient = 0, older = 0;
+    // Indentation, the first word of the line, the last identifier before
+    // a colon or assignment, sentence and quote state, the word that last
+    // followed each word and the most recent capitalized word.
+    U ind = 0, pind = 0, lead = 1, fw = 0, fwl = 1, idh = 0, lastid = 0, kw = 0, lstart = 0;
+    U keyw = 0, quote = 0, sent = 0, capw = 0, lastcap = 0, follow[65536];
     void remember(U byte) {
+        bool an = (byte | 32) >= 97 && (byte | 32) <= 122;
+        if (byte == 10) {
+            pind = ind;
+            ind = fw = lstart = keyw = 0;
+            lead = fwl = 1;
+        } else {
+            if (lead) {
+                if (byte == 32)
+                    ind++;
+                else if (byte == 9)
+                    ind = (ind | 7) + 1;
+                else {
+                    lead = 0;
+                    lstart = byte;
+                }
+            }
+            if (!lead && fwl) {
+                if (an)
+                    fw = fw * 31 + byte;
+                else {
+                    if (!fw)
+                        fw = byte + 7777;
+                    fwl = 0;
+                }
+            }
+        }
+        if (an)
+            idh = idh * 31 + byte;
+        else if (idh) {
+            lastid = idh;
+            idh = 0;
+        }
+        if (byte == ':')
+            kw = lastid;
+        if (byte == ':' || byte == '=')
+            keyw = word ? word : last;
+        if (byte == ';')
+            keyw = 0;
+        if (byte == '"')
+            quote ^= 1;
+        if (an) {
+            if (!wlen)
+                capw = byte < 97;
+            sent = 0;
+        } else {
+            if (word) {
+                follow[last & 65535] = word;
+                if (capw)
+                    lastcap = word;
+            }
+            if (byte == '.' || byte == '?' || byte == '!')
+                sent = 1;
+        }
         if (!line) {
             oldfirst = first;
             first = header = byte;
@@ -1048,7 +1131,7 @@ struct Model {
             for (U k = 0; k < networks; k++) {
                 auto &model = net[k];
                 if (model.t)
-                    model.update(target);
+                    model.update(target, binary ? nullptr : final);
                 model.forward(binary && !(13 >> k & 1) ? alternate : ctx, k);
             }
         }
@@ -1082,6 +1165,55 @@ struct Model {
         if (fields)
             for (int j = 0; j < 24; ++j)
                 ctx[j + 32] = tables[j];
+        const bool text = !binary && !pic;
+        bool on[N];
+        for (int j = 0; j < N; j++)
+            on[j] = j < 88 || (text && j >= 96);
+        if (fields) {
+            // Program and news structure: indentation, the bytes above and
+            // the first word and keyword of the line.
+            U ai = prev2line + 1 + line;
+            auto above = [&](U i) -> U {
+                return prevline && i > prev2line && i < prevline ? buffer[i & mask] : 0;
+            };
+            U A0 = above(ai - 1), A = above(ai), A2 = above(ai + 1), li = std::min(ind, 63u);
+            U extra[8] = {(lead * 64 + li) * 256 + a,
+                          (std::min(pind, 63u) * 64 + li) * 65536 + (fw & 65535),
+                          fw * 257 + word,
+                          fw * 65536 + h[2],
+                          A * 65536 + A2 * 256 + a,
+                          (A0 * 256 + A) * 256 + A2,
+                          kw * 311 + word,
+                          (li * 256 + A) * 256 + a};
+            for (int j = 0; j < 8; j++) {
+                on[88 + j] = true;
+                ctx[88 + j] = extra[j] + 0x5bd1e995u * (j + 1);
+            }
+        }
+        // Look up the run maps. Their remembered bytes also form four
+        // indirect contexts.
+        Run *run[16];
+        bool known[16];
+        if (text) {
+            ctx[96] = word * 31 + follow[last & 65535] + 8 * 0x2545f491u;
+            ctx[97] = word * 31 + lastcap + 19 * 0x2545f491u;
+            constexpr int from[16] = {1, 2, 3, 4, 5, 6, 7, 14, 15, 25, 28, 41, 43, 47, 55, 59};
+            for (int k = 0; k < 16; k++) {
+                U key = hash(ctx[from[k]] + (k + 77) * 0x9e3779b9u);
+                run[k] = &runs[key & ((1 << 20) - 1)];
+                known[k] = run[k]->tag == (key >> 16) && run[k]->count;
+                if (run[k]->tag != (key >> 16)) {
+                    run[k]->tag = key >> 16;
+                    run[k]->count = 0;
+                }
+            }
+            auto rb = [&](int k) -> U { return known[k] ? run[k]->byte : 256u; };
+            ctx[98] = rb(7) * 512 + rb(8) + 102 * 0x2545f491u;
+            ctx[99] = rb(3) * 512 + rb(7) + 108 * 0x2545f491u;
+            ctx[100] = (rb(7) * 512 + rb(9)) * 4 + (known[7] ? std::min<U>(3, run[7]->count) : 0) +
+                       107 * 0x2545f491u;
+            ctx[101] = rb(1) * 512 + rb(2) + 100 * 0x2545f491u;
+        }
         U bestByte = 0;
         if (!pic)
             for (U i = 1; i < 256; i++)
@@ -1097,7 +1229,8 @@ struct Model {
         for (int start : {7, 3}) {
             Bucket *rows[N];
             for (int j = 0; j < (pic ? 12 : N); ++j)
-                rows[j] = &lookup(ctx[j] + (prefix * 53 + j) * 0x9e3779b9u);
+                if (on[j])
+                    rows[j] = &lookup(ctx[j] + (prefix * 53 + j) * 0x9e3779b9u);
             unsigned path = 1;
             for (int s = start; s > start - 4; --s) {
                 U near = pic ? pixel_contexts(rows, pixels, s) : 0;
@@ -1107,12 +1240,13 @@ struct Model {
                 State *states[N];
                 U order = 0;
                 for (int j = 0; j < N; ++j) {
+                    states[j] = nullptr;
+                    if (!on[j])
+                        continue;
                     const auto &history = rows[j]->tree[pic && j >= 12 ? 0 : path - 1];
                     int l = history.n(0), r = history.n(1);
-                    if (!(l | r)) {
-                        states[j] = nullptr;
+                    if (!(l | r))
                         continue;
-                    }
                     if (j < 10)
                         order = j;
                     State &v = st[j][256 * (history.code & 7) + quant(l) * 16 + quant(r)];
@@ -1124,6 +1258,22 @@ struct Model {
                     x[4 * j + 2] = odds[int(v.p * 4096 + .5f)];
                     x[4 * j + 3] = (v.p - .5f) * 4;
                 }
+                // A run map votes while its byte agrees with the bits so far.
+                // The count and bit position select a learned confidence.
+                State *votes[16] = {};
+                if (text)
+                    for (int k = 0; k < 16; k++) {
+                        U rb = run[k]->byte;
+                        if (!known[k] || ((rb | 256) >> (s + 1)) != prefix)
+                            continue;
+                        State &v = runState[k][std::min<U>(31, run[k]->count)][s];
+                        votes[k] = &v;
+                        if (!v.age)
+                            v.p = 1 - .5f / (run[k]->count + 1);
+                        float sign = (rb >> s) & 1 ? 1.f : -1.f;
+                        x[D - 17 - 2 * k] = sign * odds[int(v.p * 4096 + .5f)];
+                        x[D - 18 - 2 * k] = sign * (v.p - .5f) * 4;
+                    }
                 if (!pic) {
                     float rn = ppm.prob[prefix * 2 + 1] / ppm.prob[prefix];
                     x[D - 8] = odds[int(4096 * rn + .5f)];
@@ -1209,6 +1359,22 @@ struct Model {
                 }
                 if (!pic)
                     id[30] = 141000 + bestByte * 8 + s;
+                // Eight more experts follow punctuation, the match byte,
+                // column, previous word, line start, sentence and keyword.
+                const int Mr = text ? M : 32;
+                if (text) {
+                    U keys[8] = {(punct & 255) * 256 + prefix,
+                                 length ? 32768 + ((remap(buffer[match & mask]) * 256 + prefix) & 32767)
+                                        : prefix,
+                                 (std::min(63u, line) * 4 + std::min(3u, wlen)) * 256 + prefix,
+                                 hash(last * 31 + prefix) & 65535,
+                                 lstart * 256 + prefix,
+                                 (hash(punct & 65535) & 8191) * 8 + s,
+                                 ((quote * 2 + sent) * 2 + capw) * 256 + prefix,
+                                 (hash(keyw) & 255) * 256 + prefix};
+                    for (int j = 0; j < 8; j++)
+                        id[32 + j] = 146000 + (j << 14) + (hash(keys[j] + 99) & ((1 << 14) - 1));
+                }
                 float *blend = mix2[order * 64 + m * 8 + s + (binary ? 1024 : pic ? 2048 : 0)];
                 // Combine experts for this prefix, byte history and word state.
                 float *b2 = mix3[prefix * 16 + (a >> 4)];
@@ -1219,7 +1385,7 @@ struct Model {
                 if (!pic)
                     x[D - 16] = boost * 3.0f;
                 float z[M], sum = 0;
-                for (int j = 0; j < M; ++j) {
+                for (int j = 0; j < Mr; ++j) {
                     z[j] = std::clamp(mixers[id[j]].dot(x) + boost * .4f, -12.f, 12.f);
                     sum += (blend[j] + b2[j] + b3[j] + b4[j] + b5[j]) * z[j];
                 }
@@ -1249,6 +1415,7 @@ struct Model {
                     score += v[0] * (1 - frac) + v[1] * frac;
                 }
                 float adjusted = pic ? p : squash(score);
+                final[7 - s] = adjusted;
                 unsigned p0 = std::clamp(int((1 - adjusted) * 65536 + .5f), 1, 65535);
                 unsigned bit = coder.bit(p0, (input >> s) & 1);
 
@@ -1279,7 +1446,7 @@ struct Model {
                     v[1] += correction * frac;
                 }
                 // Train both layers only after the real bit is known.
-                for (int j = 0; j < M; ++j) {
+                for (int j = 0; j < Mr; ++j) {
                     // Combine each expert's own error with the gradient
                     // of the final prediction through its mixing weight.
                     float local = (bit - squash(z[j]));
@@ -1311,8 +1478,15 @@ struct Model {
                     b4[j] += delta;
                     b5[j] += delta;
                 }
+                for (int k = 0; k < 16; k++)
+                    if (votes[k]) {
+                        State &v = *votes[k];
+                        v.age = std::min(v.age + 1, 400);
+                        v.p += ((bit == ((run[k]->byte >> s) & 1)) - v.p) / (v.age + 1.5f);
+                    }
                 for (int j = 0; j < N; ++j) {
-                    rows[j]->tree[pic && j >= 12 ? 0 : path - 1].update(bit);
+                    if (on[j])
+                        rows[j]->tree[pic && j >= 12 ? 0 : path - 1].update(bit);
                     if (states[j]) {
                         State &v = *states[j];
                         v.age = std::min(v.age + 1, 400);
@@ -1326,6 +1500,15 @@ struct Model {
             }
         }
         U byte = prefix - 256;
+        if (text)
+            for (auto r : run) {
+                if (r->count && r->byte == byte)
+                    r->count += r->count < 255;
+                else {
+                    r->byte = byte;
+                    r->count = 1;
+                }
+            }
         if (!pic)
             ppm.update(byte);
         target = byte;
