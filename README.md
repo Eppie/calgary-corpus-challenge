@@ -2,7 +2,10 @@
 
 The challenge entry is **537,152 bytes** including the decoder. It restores
 all 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html) files,
-3,141,622 bytes in total. The entry at `81f0e05` took 538,646 bytes, the one at `1c86e72` 542,159, the one at `c083a59` 542,581, the one at `628a36f` 544,737, the one at `235c872` 546,357,
+3,141,622 bytes in total. The challenge page lists it as the smallest
+entry, added on December 24, 2026.
+
+The entry at `81f0e05` took 538,646 bytes, the one at `1c86e72` 542,159, the one at `c083a59` 542,581, the one at `628a36f` 544,737, the one at `235c872` 546,357,
 the one at `1de0577` 548,985 and
 the one at `7729a8c` took 559,835 bytes.
 
@@ -64,8 +67,11 @@ Linux with GCC, use these commands.
 ```sh
 7z x ../source.7z
 g++ -std=c++17 -O3 -march=westmere -ffp-contract=off -fno-math-errno -fopenmp d.cpp -o restore
-OMP_STACKSIZE=2M OMP_PROC_BIND=spread ./restore d
+./restore d
 ```
+
+The challenge page records the entry as run this way. The full tests
+here set `OMP_STACKSIZE=2M OMP_PROC_BIND=spread`, which is optional.
 
 The decoder takes exactly one file argument. It learns from the bytes
 it reconstructs. It checks input length and creates the 14 output files
