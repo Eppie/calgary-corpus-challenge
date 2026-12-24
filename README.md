@@ -1,8 +1,8 @@
 # Calgary self-extractor
 
-The challenge entry is **538,646 bytes** including the decoder. It restores
+The challenge entry is **537,216 bytes** including the decoder. It restores
 all 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html) files,
-3,141,622 bytes in total. The entry at `1c86e72` took 542,159 bytes, the one at `c083a59` 542,581, the one at `628a36f` 544,737, the one at `235c872` 546,357,
+3,141,622 bytes in total. The entry at `81f0e05` took 538,646 bytes, the one at `1c86e72` 542,159, the one at `c083a59` 542,581, the one at `628a36f` 544,737, the one at `235c872` 546,357,
 the one at `1de0577` 548,985 and
 the one at `7729a8c` took 559,835 bytes.
 
@@ -27,7 +27,16 @@ The word network predicts the next word from the four LSTM states and
 the two previous words over a vocabulary that grows as text is decoded.
 The bounded restore took 1h 01m on a machine running other jobs, with a
 peak resident size of 3,531 MiB, so the memory cap for that test is now
-3,789 MiB. Extraction time
+3,789 MiB.
+
+Removing parts that no longer paid saved 932 bytes of data and 498
+bytes of decoder: the residual loss for the LSTMs, some duplicated
+contexts and per-context weight rows, and decoder-side validity checks.
+Word scores are also recomputed after each separator, and object files
+train the LSTM matrices at full rate. The decoder no longer rejects a
+damaged archive at the removed checks. The bounded restore took 51
+minutes on a machine running other jobs, with a peak resident size of
+3,531 MiB. Extraction time
 and memory have not been remeasured on an idle machine. The timings
 below are for `1de0577`.
 
@@ -38,14 +47,14 @@ fell by about 396 MiB.
 
 | Part of `build/source.7z` | Bytes |
 | --- | ---: |
-| Arithmetic-coded data `d`, stored verbatim | 525,895 |
-| C++17 decoder `d.cpp`, PPMd order 6 | 12,625 |
+| Arithmetic-coded data `d`, stored verbatim | 524,963 |
+| C++17 decoder `d.cpp`, PPMd order 7 | 12,127 |
 | 7z headers | 126 |
-| **Complete archive** | **538,646** |
+| **Complete archive** | **537,216** |
 
 Archive SHA-256 for the Linux build with p7zip 16.02 is
-`b311061f2035d77227ee44341f03c46c6a9e81bf02330df28e5893033fb82ebe`.
-The uncompressed decoder is 32,703 bytes.
+`ae05d8d8b3f5026aa8f53773b390b15ed813d688d19e666a35bc0703eb37ae63`.
+The uncompressed decoder is 30,814 bytes.
 
 ## Extract the entry
 

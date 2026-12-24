@@ -48,8 +48,13 @@ def abbreviate(source, plan):
         return source
     symbols = plan['symbols']
     local = {k: iter(v.split()) for k, v in symbols.items() if ' ' in v}
-    text = ''.join(next(local[t]) if t in local else symbols.get(t, t)
-                   for t in TOKENS.findall(source))
+    parts = [next(local[t]) if t in local else symbols.get(t, t)
+             for t in TOKENS.findall(source)]
+    # Token replacements found by the tuner. Each one was accepted only
+    # after GCC produced the same executable.
+    for index, replacement in plan.get('edits', []):
+        parts[index] = replacement
+    text = ''.join(parts)
     if digest(text) != plan['packed']:
         raise ValueError('Unexpected decoder after applying the identifier table')
     return text
@@ -134,6 +139,15 @@ def spelling(s, zero='0'):
     s = s.replace('=false;', '=0;').replace('=true;', '=1;')
     if zero == '{}':
         s = s.replace('return 0;', 'return{};')
+    # Qualifiers that do not change the single translation unit's behavior.
+    s = re.sub(r'\binline |alignas\(\d+\)', '', s)
+    s = re.sub(r'\b(?:nullptr|false)\b', '0', s)
+    s = re.sub(r'\btrue\b', '1', s)
+    s = re.sub(r'\bconst (?=(?:float|U|Frame|bool|int|void) ?\*?)', '', s)
+    s = s.replace('const auto&history', 'auto&history').replace(')const{', '){')
+    s = re.sub(r'(?<![\w ])constexpr (?=(?:U|int) \w+\[)', '', s)
+    s = re.sub(r'(?<![\w ])constexpr (?=(?:U|int) \w+=)', 'const ', s)
+    s = re.sub(r'static (?=(?:float tanh1|float sig|void forward_mat|int quant)\()', '', s)
     return s
 
 
