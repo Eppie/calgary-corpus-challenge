@@ -1,8 +1,8 @@
 # Calgary self-extractor
 
-The challenge entry is **542,159 bytes** including the decoder. It restores
+The challenge entry is **538,646 bytes** including the decoder. It restores
 all 14 [Calgary corpus](https://mattmahoney.net/dc/calgary.html) files,
-3,141,622 bytes in total. The entry at `c083a59` took 542,581 bytes, the one at `628a36f` 544,737, the one at `235c872` 546,357,
+3,141,622 bytes in total. The entry at `1c86e72` took 542,159 bytes, the one at `c083a59` 542,581, the one at `628a36f` 544,737, the one at `235c872` 546,357,
 the one at `1de0577` 548,985 and
 the one at `7729a8c` took 559,835 bytes.
 
@@ -18,8 +18,16 @@ every 16, object-file networks that train on the last 16 after every 8,
 and more final-layer weight sets for text saved 2,519 bytes of data for
 363 bytes of decoder. Four more `obj2` instruction contexts, a finer
 run-map confidence state and two retuned mixer steps for text saved 551
-bytes of data for 129 bytes of decoder. The bounded restore took 2h 08m
-on a loaded machine with a peak resident size of 3,390 MiB. Extraction time
+bytes of data for 129 bytes of decoder.
+
+A word-level network for text, block-structured branches for `obj2`
+with contexts from that structure, and a bitmap model for its cursors,
+icons and font saved 5,133 bytes of data for 1,620 bytes of decoder.
+The word network predicts the next word from the four LSTM states and
+the two previous words over a vocabulary that grows as text is decoded.
+The bounded restore took 1h 01m on a machine running other jobs, with a
+peak resident size of 3,531 MiB, so the memory cap for that test is now
+3,789 MiB. Extraction time
 and memory have not been remeasured on an idle machine. The timings
 below are for `1de0577`.
 
@@ -30,14 +38,14 @@ fell by about 396 MiB.
 
 | Part of `build/source.7z` | Bytes |
 | --- | ---: |
-| Arithmetic-coded data `d`, stored verbatim | 531,028 |
-| C++17 decoder `d.cpp`, PPMd order 8 | 11,005 |
+| Arithmetic-coded data `d`, stored verbatim | 525,895 |
+| C++17 decoder `d.cpp`, PPMd order 6 | 12,625 |
 | 7z headers | 126 |
-| **Complete archive** | **542,159** |
+| **Complete archive** | **538,646** |
 
 Archive SHA-256 for the Linux build with p7zip 16.02 is
-`40b65800ab0c662174aadc79adc83819fe7aaee59f54a5af709dde3e0a8686ac`.
-The uncompressed decoder is 27,761 bytes.
+`b311061f2035d77227ee44341f03c46c6a9e81bf02330df28e5893033fb82ebe`.
+The uncompressed decoder is 32,703 bytes.
 
 ## Extract the entry
 
@@ -106,7 +114,7 @@ the extra flags. Make does not track changes to compiler flags.
   550,000 bytes. `make unpack-source` copies the exact archive members
   to `build/entry/d.cpp` and `build/entry/d`.
 - `make test-bounded` compiles the packed decoder on x86-64 Linux,
-  runs it under a 3,500 MiB address space cap and a six-hour timeout,
+  runs it under a 3,789 MiB address space cap and a six-hour timeout,
   and reports time and peak resident memory using GNU time.
 - `make test-source` runs a host build of the same decoder with no
   resource limits. Use `DECODE_FLAGS=-fopenmp` with GCC to enable parallelism.

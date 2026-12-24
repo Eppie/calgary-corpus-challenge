@@ -66,7 +66,7 @@ echo "All 14 files and the combined SHA-256 match."
 endef
 
 test-bounded: DECODE_FLAGS := $(linux_flags)
-test-bounded: run_limits := ulimit -v 3584000 && export OMP_STACKSIZE=2M &&
+test-bounded: run_limits := ulimit -v 3880000 && export OMP_STACKSIZE=2M &&
 test-bounded: run_decoder := /usr/bin/time -v timeout 6h
 test-bounded test-source: check-size
 	@set -e; dir=$$(mktemp -d build/restore.XXXXXX); trap 'rm -rf "$$dir"' EXIT; \
