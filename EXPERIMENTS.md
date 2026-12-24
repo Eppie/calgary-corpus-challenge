@@ -5,6 +5,499 @@ A package includes everything needed for extraction on the tested platform,
 including either the executable or the C++ decoder. The target applies to
 the package.
 
+## Verified packages from `1de0577` to `9241bbf`
+
+Each row is a complete package: one stored data stream, the C++ decoder
+compressed with PPMd, and 126 bytes of 7z headers. The sections below
+take the commits in reverse order.
+
+| Commit | Data | Decoder | Complete 7z | Restore | Peak MiB | Added at this commit |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `1de0577` | 539,675 | 9,184 | 548,985 | 23m 32s | 2,969 | Starting point |
+| `235c872` | 536,381 | 9,850 | 546,357 | | 3,161 | Text run maps, contexts and mixer sets, residual LSTM loss |
+| `628a36f` | 534,098 | 10,513 | 544,737 | | 3,164 | Exact 68000 parser for `obj2`, absolute VAX call targets in `obj1` |
+| `c083a59` | 531,579 | 10,876 | 542,581 | 1h 31m | 3,388 | Overlapping training windows, more final-layer sets for text, twelve `pic` networks |
+| `1c86e72` | 531,028 | 11,005 | 542,159 | 2h 08m | 3,390 | Finer run-map confidence, four more `obj2` contexts |
+| `81f0e05` | 525,895 | 12,625 | 538,646 | 1h 01m | 3,531 | Word-level network and four indirect contexts for text, structured `obj2` branches, 14 structure contexts, bitmap model |
+| `7170323` | 524,963 | 12,127 | 537,216 | 51m | 3,531 | Removals, word scores after separators, object-file LSTM rate, pixel-state rate |
+| `9241bbf` | 524,963 | 12,063 | **537,152** | | | Longer decoder name search |
+
+Every package comes from a full encode of the 14 originals on x86-64
+Linux. `make test-bounded` then restored all 14 files from the packed
+decoder and matched each one. The restores from `235c872` on shared
+the machine with other jobs. The address space cap for the test is
+3,500 MiB up to `1c86e72` and 3,789 MiB from `81f0e05`. The decoder at
+`9241bbf` compiles to the same executable as the one at `7170323` apart
+from the linker's build ID. The decoder source grew from 22,754 to
+30,795 bytes. The packages use PPMd order 8 up to `1c86e72`, order 6
+at `81f0e05` and order 7 after that.
+
+The model cost per file at `81f0e05` sums to 525,891 bytes. The final
+four arithmetic-coder bytes are charged to `pic`.
+
+| File | `1de0577` | `81f0e05` |
+| --- | ---: | ---: |
+| `book1` | 179,835 | 177,917 |
+| `book2` | 109,478 | 107,527 |
+| `paper1` | 9,611 | 9,425 |
+| `paper2` | 15,408 | 15,151 |
+| `news` | 77,406 | 75,355 |
+| `bib` | 16,997 | 16,882 |
+| `trans` | 9,305 | 9,137 |
+| `progc` | 7,657 | 7,433 |
+| `progp` | 6,413 | 6,065 |
+| `progl` | 9,105 | 8,767 |
+| `obj1` | 7,182 | 6,219 |
+| `obj2` | 37,687 | 33,598 |
+| `geo` | 37,609 | 37,506 |
+| `pic` | 15,982 | 14,913 |
+| **Data** | **539,675** | **525,895** |
+
+### How the trials were measured
+
+Most trials below replay a recorded run. The four LSTMs' per-bit
+predictions are written out once, and a single-threaded build runs
+the contexts, mixers and calibration against that record. With no
+change the replay reproduces the encoder's per-file sizes exactly.
+For the first text stack it predicted −3,122 bytes and the full
+encode gave −3,130. Once the networks train partly on the coded
+probability, a better mixture changes what they learn. The word
+network measured −3,236 by replay and −2,873 in a full encode.
+
+A cheaper screen codes only the first 100,000 bytes of `book1`, `book2`
+and `news`, 30,000 of `bib` and `trans` and 40,000 of `progc` and
+`progl`, 100,718.9 bytes at `1de0577`. Changes that act on every file
+move the full text about 4.4 times as far. A screen on `book1` alone
+misleads. Run maps saved 27 bytes on its first 300,000 bytes and 1,027
+on the ten files.
+
+Encodes on Apple Silicon and on x86-64 Linux gave the same data size
+byte for byte. A text stream encoded on Apple Silicon decoded to identical
+files on Linux.
+
+## Removals and decoder names at `7170323` and `9241bbf`
+
+Each part of the model at `81f0e05` was switched off in turn and the
+stream replayed. Parts whose removal cost fewer data bytes than their
+source were taken out. Together the removals saved 730 data bytes and
+476 bytes of compressed decoder before name tuning.
+
+- The residual loss for the LSTMs, described under `c083a59`. It saved
+  476 bytes on its own at `1de0577` and 164 on the first text stack.
+  Beside the word network it cost 246.
+- One final-layer weight set now shares a single row, and two
+  first-layer mixer sets are never selected.
+- Contexts that duplicated others for text, structured files, `obj2`
+  and line breaks.
+- Validity checks that only the encoder needs. The decoder no longer
+  rejects a damaged archive at those points.
+
+The word network now recomputes its scores after every byte that is
+not a letter, so the next word's prediction sees the LSTM states after
+`. `, `, ` or a line break. Training still uses one target per word.
+That saved 178 bytes by replay on the ten text files. A full encode
+gave 528,060 bytes against 528,155 with scores computed at word ends
+only, both with the object-file models of `1c86e72`.
+
+After the reset at `obj1` the LSTM matrices train at the full rate, not
+0.7 of it. The bitmap pixel states in `obj2` adapt at a fixed step of
+1/2.5. With an age limit of 8, 5, 3, 2 or 1 the replay gave 0, −17,
+−32, −41 and −53 bytes. A second, slower state per context saved 11
+more. The two changes took `obj1`, `obj2` and `geo` from 77,322.7 to
+77,250.9 bytes after the text files of `81f0e05`.
+
+### Decoder names and token edits
+
+A search tool builds the name table. It parses the generated decoder
+with libclang, lets two declarations share a name unless one is
+visible where the other is used, and prices each trial with PPMd in
+memory. After every round GCC compiles the best decoder, and the
+stripped executable must match the reference byte for byte. Renames
+that change it are found by bisection and banned. Six minutes of this
+search on the `1de0577` decoder beat the earlier staged search by 232
+bytes.
+
+| Decoder | Untuned | Names tuned | Names and token edits |
+| --- | ---: | ---: | ---: |
+| `1de0577` | | 8,952 | |
+| `235c872` | 12,343 | 9,850 | 9,737 |
+| `628a36f` | 13,000 | 10,513 | 10,434 |
+| `81f0e05` | 15,548 | 12,625 | |
+
+Token edits drop `const`, `static`, `inline`, redundant `else`, cast
+type names, grouping parentheses and braces, and shorten float
+literals. Each is kept only if the executable is unchanged. On the
+`235c872` decoder they removed 345 tokens, 539 source bytes. The
+packages use them from `7170323`.
+
+GCC's output depends on one identifier. In the `81f0e05` decoder a
+constant-propagated clone of the model's main routine comes out 290
+bytes larger for most spellings of the global model object. No single
+letter reproduces the reference executable. Of 144 spellings tried, 16
+do, and the table is restricted to those.
+
+Packed alone, the `d.cpp` of `9241bbf` takes 12,177 bytes in 7z with
+PPMd order 7, headers included. ZPAQ's best preset gave 12,468, bzip2 13,369, xz
+13,480 and LZMA 13,567.
+
+### Where the text bytes are
+
+Replay of the ten text files at `7170323` gives 432,832.6 bytes.
+
+| Symbol class | Bytes | Bits per symbol |
+| --- | ---: | ---: |
+| Letters inside words | 180,994 | 1.16 |
+| First letter of a word | 160,224 | 3.42 |
+| Punctuation after a word | 26,094 | |
+| Spaces | 22,069 | |
+| Other symbols | 21,716 | |
+| Digits | 12,721 | |
+| Line breaks | 9,013 | |
+
+Line breaks split into 3,797 bytes for newlines left in the text and
+5,216.5 for the break streams of the books and papers. In `book1` the
+598 bytes of six-bit offsets are paid at each of 16,622 breaks, of
+which 691 are split words.
+
+### Line-break model trials
+
+The break streams do not depend on the main model, so the break model
+alone measures them exactly. None of this is in the package.
+
+Two more weight rows, one chosen by the character classes either side
+of the space and one by the lengths of the last two lines, save 197
+bytes. A split bit keyed by remaining width and word length, coded
+before the offset tree, takes the `book1` offsets from 598 to 510.
+Together they give 4,932.8 bytes against 5,216.5 for 107 more bytes of
+compressed decoder before name tuning. Sixteen other break contexts
+saved at most ten bytes each.
+
+Leaving paragraph-end newlines in the `book1` text cost 233 bytes in a
+full run with a 48-character threshold and 650 with 52. A flag byte
+before capitalised words saved 99 bytes on `book1`. Before every
+word-initial capital it cost 112.
+
+## Word-level network and structured `obj2` at `81f0e05`
+
+### Word network
+
+The vocabulary holds every word of letters seen so far, case-sensitive
+and up to 23 letters. At a word end a 48-unit tanh layer reads the
+2,048 hidden values of the four LSTMs with embeddings of the last
+word, the word before it and a hash of the pair. A softmax scores each
+known word, with a learned bias on the log of the time since its last
+use. Training runs every eight words with Adam at 0.003, and at a
+twentieth of that for the matrix on the LSTM states.
+
+Inside a word, the candidates that agree with the letters so far give
+a next-byte distribution. The byte trie spells unknown words, weighted
+by the probability of an unknown word. The distribution enters the
+mixers as one pair of inputs.
+
+A full encode on `1c86e72` with the network and the four indirect
+contexts gave 528,155 bytes against 531,028. The compressed decoder
+grew from 13,564 to 14,784 bytes before name tuning. Peak resident
+memory on Apple Silicon rose by 134 MiB. The rows below are replays of the
+ten text files from a base of 436,530.
+
+| Word network variant | Text bytes |
+| --- | ---: |
+| Last word and pair hash only, no LSTM state | 434,690 |
+| State of one LSTM, matrix at the full rate | 434,449 |
+| States of all four, full rate | 435,225 |
+| All four, matrix at 0.1 / 0.03 of the rate | 433,874 / 433,856 |
+| All four with three embeddings, matrix at 0.05 | 433,711 |
+| Same without a per-separator bias table | 433,638 |
+| Adam over all seen words, not only touched rows | 433,294 |
+| 32 / 64 hidden units in that form | 433,457 / 433,246 |
+| New word starts from its other-case twin | 433,340 |
+
+On `book1` without LSTM state, removing the recency bias cost 193
+bytes.
+
+The four indirect contexts hash the last byte that followed a context
+with the byte before that byte last changed. Beside the word network
+they save 255 bytes for 76 bytes of source.
+
+A second partial-match model over hashed word chains saved 358 bytes
+on the `1c86e72` stack, or 387 with an escape scale of 0.7. Beside the
+word network it saves 293 for 181 bytes of source and about 150 MiB.
+Shorter chains saved 123 to 220. It is left out.
+
+Signals from the word network were tried as ordinary model inputs. As
+contexts, the top candidate with the position in the word saved 66.5
+bytes and four such contexts together 102.2. A final-layer set keyed
+by the network's top byte saved 14.6 and a calibration map 0.3.
+Computing the signals takes about 250 source characters, so none is
+used.
+
+### Branch structure in `obj2`
+
+A forward conditional branch with a word displacement loses the
+displacement. A marker word at its target closes it. Other word
+branches and loop instructions are coded relative to the innermost
+open branch or frame setup. Pushed literals are coded in place. This
+took `obj2` from 35,839.0 to 34,920.4 bytes.
+
+| Change on top of the branch structure | `obj2` |
+| --- | ---: |
+| 14 contexts: procedure number, enclosing branch types and age, block hash, last call, rolling opcode hash, last operand of this opcode and kind | −763 |
+| Bitmap bit model with eight pixel contexts for cursors, icons and the font | −432 |
+| Three zero-mask and stride contexts before the code | −101 |
+| Marker words kept out of the opcode history | −18 |
+| Font row contexts removed | +2.6 |
+
+A full run confirmed the total at 33,609.9. Giving three LSTMs stride
+contexts in `obj1`, not one, saved 19.2 bytes there.
+
+| Left out | `obj2` | Source bytes |
+| --- | ---: | ---: |
+| Operand candidates as direct mixer inputs | −73 | +324 |
+| Record model for dialog item lists | −149 | +382 |
+| Mixer sets through the text selectors, 16 keys one at a time | +200 to +365 | |
+| Calibration keys with branch state | −10 to −22 | |
+| Pixel-keyed mixer sets for bitmaps | −24 | |
+| Deterministic-state input replacing the one-sided indicator | +60 | |
+| Fresh model at the start of `obj2` | +318 | |
+| More stride networks outside the code | +4 | |
+
+The operand candidates saved 125 bytes before the 14 contexts existed.
+A fresh model at `obj1` gave 6,453 against 6,239. Without the frame-size
+token `obj2` costs 263 bytes more in a full run. Frame-size contexts
+recover 54 to 67 of that. The remaining 200 or so match what the
+transform's source costs, so the transform stays.
+
+## Run-map confidence and `obj2` contexts at `1c86e72`
+
+The run-map confidence state is also indexed by the time since the
+context was last seen and by the length of the run the current byte
+replaced, four buckets each. The final-layer step is halved for text,
+the mixer step normaliser is 1.5 times larger, and the confidence age
+cap is 200. Replay gave 437,539 bytes for the ten text files against
+437,851.
+
+Splitting the confidence by agreement with the LSTMs' top byte cost
+216 bytes, and by agreement with the match byte 85. The time since the
+context was seen saved 26 alone and the replaced run length 52.
+
+A sweep of 14 constants on that stack moved the total by at most 163
+bytes each. Halving the final-layer step gave the most.
+
+Zeroing one context slot at a time showed twelve slots that do nothing
+for `obj2`. Four contexts chosen greedily now use them: the last two
+opcodes masked to operation bits (−54.0), the last immediate (−43.8),
+the last operand of the due kind with the opcode (−37.4) and the
+opcodes one, three and five back (−34.9). A fifth would have saved
+22.5. The four cost 31 bytes of compressed decoder.
+
+### The stage after the mixers
+
+On this stack the LSTM mean alone codes the ten text files in about
+466,800 bytes, the context models alone in about 448,500 and the
+mixture in 437,539.5. For each of 31 keys built from signals available
+after the mixers, we fitted an additive log-odds correction per cell
+in hindsight on the screen's 3.5 million bits. Fitted on the first
+half of each file and applied to the second, the keys ranged from −5
+to +148 bytes, and 28 were worse than no correction. Fitted and tested
+on the same bits, the best saved 457 bytes with 11,849 cells. The
+coded probability is already calibrated against those signals.
+
+| Final-stage design, on the screen | Bytes |
+| --- | ---: |
+| Second mixer trained on the first stage's error, step 0.0003 / 0.0001 | +221 / +26 |
+| Same with steps from 0.001 to 0.01 | +1,000 to +50,000 |
+| First layer also trained through that cascade | +13,448 |
+| Independent final-layer outputs and a learned third layer | +67 to +445 |
+| Mixer set keyed by LSTM confidence, spread or agreement, 21 keys | +6 to +16 |
+| Calibration maps on the same keys | −9 to +2 |
+| Mixers with 10% / 20% / 40% of contexts hidden | +32 / +81 / +259 |
+
+Doubling the step of the word-hash final-layer set saved 39.6 bytes on
+the full text. A per-weight Adagrad step beside the plain one gave −3
+on the screen at its smallest rate and +31 to +1,265 at larger ones.
+Per-weight RMS-normalised steps cost 240 to 1,430. A deterministic-state
+input in place of the one-sided indicator cost 291 on the full text.
+
+## Overlapping windows and twelve `pic` networks at `c083a59`
+
+### LSTM training
+
+Text networks train on the last 48 bytes after every 16, with matrix
+rates at 0.7, so each byte is trained three times. Object files train
+on the last 16 bytes after every 8. The residual loss replaces each
+node's error `bit − q` with an equal blend of that and `bit − p`, where
+`p` is the probability the coder used. In full encodes on `1de0577`,
+text only, the residual loss gave 539,199 bytes and both changes
+538,256, against 539,675.
+
+On `book1` a blend weight of 0.25 saved 114 bytes, 0.5 saved 223 and
+0.65 saved 198. At 1.0 the stream grew by 5,557. Applied to every file
+the loss cost 51 on `obj2`, so it ran on text only. Overlap alone saved
+188 bytes on `book1` and 320 with the residual loss. A screen on the
+first 245,760 bytes had shown a 53-byte loss for a 32-byte window
+updated every 16.
+
+| Window / stride / matrix rate after `obj1` | `obj1` | `obj2` | `geo` |
+| --- | ---: | ---: | ---: |
+| 32 / 32 / 1 | 6,330 | 36,326 | 37,516 |
+| 16 / 16 / 1 | 6,280 | 36,207 | 37,517 |
+| 8 / 8 / 1 | 6,256 | 36,184 | 37,517 |
+| 16 / 8 / 0.7 | 6,254 | 36,126 | 37,514 |
+| 32 / 8 / 0.7 | 6,271 | 36,125 | 37,514 |
+
+Four mixer constants for object files changed with it and saved 8.4,
+87.9 and 1.8 bytes on the three files by replay.
+
+One network with the real mixer codes `book1` in 180,894 bytes, four in
+179,835 and eight in 179,653. The context models alone need 184,640.
+
+| Network trial on `book1` | Change |
+| --- | ---: |
+| Predict with averaged output weights, one network | −10 |
+| Partial-match top byte and confidence as an input, one network | −96 |
+| Same on the text stack with overlap, four networks | +53 |
+| Contexts built from the LSTMs' top byte | −5 |
+| No recurrent matrix, one network | +1,941 |
+| Embedding tables of 131,072 rows in all four, +1.54 GiB | −109 |
+| Same in two of the four, +770 MiB | −50 |
+
+On the first 245,760 bytes one network alone changed by −6 bytes at
+320 units, +100 at 768 and +3,854 at 1,024. Two stacked 320-unit
+layers cost 241. Feeding the partial-match distribution to a network
+improved it by up to 1,700 bytes alone and by nothing after mixing.
+
+Replaying stored windows on `obj1` one, two, four or eight times gave
+7,336, 7,334, 7,331 and 7,326 bytes against 7,376 for a fresh model,
+at 1.5 to 4 times the network time. Rate changes after the reset cost
+75 to 270 bytes on `obj2`, except doubled embedding rates at −35 there
+and +11 on `obj1`.
+
+### Text final layer
+
+The eight keys that select the extra first-layer sets also select
+eight final-layer weight sets. The fixed LSTM share in every mixer
+drops from 0.4 to 0.2 and the count-state age limit from 400 to 200.
+Replay gave 437,851 against 438,093, with `book1`, `paper1` and
+`paper2` 33 bytes worse between them.
+
+### Image model
+
+| Image model, `pic` coded alone | `pic` |
+| --- | ---: |
+| Six networks with one input window | 15,753 |
+| Twelve image-specific mixer contexts | 15,608 to 15,619 |
+| Six networks with different windows | 15,510 |
+| Twelve networks with different windows | 15,423 |
+| Each network's log odds also sent to the mixers | 15,360 |
+| Learning rate 0.005, not 0.003 | 15,245 |
+| Up to 8 extra early replays, 10% of early inputs hidden | 14,940 |
+| Up to 32 extra early replays, no extra mixer contexts | 14,899 |
+
+The extra replays per active pixel decay as `32 * exp(-used / 2e5)`.
+Mixers trained on text and code are zeroed when the image starts,
+which alone took the image from 15,998 to 15,774 after the other
+thirteen files. The packaged model gave 14,913 there against 15,982.
+The image step took 4,486 CPU seconds to encode against 1,104 on a
+loaded machine, with no change in peak memory.
+
+Sixteen more mixer sets saved 135 bytes for about 173 bytes of source
+and are left out. A match on glyph shapes predicted the next row with
+9.5% to 10% pixel error against 8.8% for repeating the row above. A
+calibration stage saved 11 bytes, a second stage of residual networks
+25, and a thirteenth network of 24 kinds at most 40. Averaged weights,
+384 hidden units and weight decay helped single networks only.
+
+## Exact 68000 parsing and `obj1` call targets at `628a36f`
+
+`obj1` is a VAX executable with code in bytes 1,024 to 17,408. Its 716
+longword-relative operands reach only 183 distinct targets. Coding
+each as an absolute address took the file from 7,182 to 6,338 bytes.
+`obj2` has 105 PC-relative calls costing 118 bytes, so the same
+transform has nothing to act on there.
+
+An exact count of 68000 extension words replaces the earlier skip
+heuristic and gives the kind of each operand word that is due. The
+parser took `obj2` from 37,687 to 37,439 bytes. One token for a frame
+size equal to the lowest frame offset, true of 350 of 365 frame
+setups, took it to 37,224. Further changes were replayed on the
+parser's stream.
+
+Hashing the operand kind into the 42 instruction contexts saved 223.8
+bytes. With a final-layer set by kind and bit prefix that became 267.9,
+and with three contexts on recent operands of the kind 367.1. Treating
+bytes after a return as data until the next frame setup cost 4.4.
+
+The package took `obj1`, `obj2` and `geo` from 82,478 to 80,172 bytes
+in a run forked after the text files. Decoder cost was measured before
+name tuning.
+
+| Part | Decoder bytes | Data bytes saved |
+| --- | ---: | ---: |
+| VAX transform | +119 | 844 |
+| Frame-size token | +227 | 215 |
+| Parser, kinds, kind keys and four contexts | +453 | about 950 |
+| Six row contexts for the font and `geo` headers | +182 | about 200 |
+| Opcode-skeleton match with 8- and 12-opcode hashes | +247 | about 165 |
+
+The skeleton match is left out and the row contexts are cut to two.
+Predicting frame offsets by move-to-front rank saved about 100 bytes
+for about 500 of source. Kind-keyed selectors for seven other mixer
+sets ranged from −10.4 to +56.6 on `obj2`. The LSTMs' top byte or
+separate log odds as mixer inputs cost 4.5 to 23.1.
+
+For the `geo` samples, a sixth predictor stacking the other five saved
+26 bytes of 37,201.8. A second, wider logistic per filter cost 6 to
+305, and warping the mixture by a histogram of its own probability
+transform 0.7 to 413.
+
+## Run maps, contexts and mixer sets for text at `235c872`
+
+A run map stores, for one hashed context, the byte that followed it
+last and a confidence state for that byte. Sixteen maps each give the
+mixers two inputs. The package also adds eight contexts for structured
+files, a word with the word that followed the previous word, a word
+with the last capitalised word, four contexts built from run-map
+bytes, and eight first-layer mixer sets. Their keys are the last
+punctuation, the match byte, column with word length, the previous
+word, the byte at line start, the last two punctuation marks, quote
+and sentence state, and a keyword.
+
+All rows are replays of the ten text files from 441,215 bytes.
+
+| Trial | Text bytes | Change |
+| --- | ---: | ---: |
+| History table of 2^26 / 2^27 buckets | 441,188 / 441,209 | −27 / −6 |
+| Final-layer set keyed by LSTM top byte and confidence | 441,289 | +73 |
+| Eight first-layer mixer sets, first choice of keys | 440,598 | −617 |
+| Sixteen run maps | 440,188 | −1,027 |
+| Run maps, mixer sets and structured-file contexts | 439,127 | −2,088 |
+| Also the six word and run-byte contexts | 438,481 | −2,735 |
+| Best eight mixer keys | 438,005 | −3,210 |
+| Keys hashed to 14 bits each, as packaged | 438,093 | −3,122 |
+| Space moved into the lowercase block of the symbol tree | 442,694 | +1,479 |
+| Letters in frequency order / vowels first | 441,517 / 441,371 | +302 / +156 |
+
+A full encode of that stack gave 536,545 bytes against 539,675, and
+the residual LSTM loss brought the package to 536,381. Paired replays
+under load took 795 and 1,249 seconds, 57% more single-threaded model
+time on text.
+
+The eight structured-file contexts alone saved 315 bytes, all on
+`trans` and the three program files. A second candidate byte per run
+map cost 15 on the screen, and a 17th map saved two to three. A
+duplicate mixer bank at 3 or 0.3 times the rate cost 287 or 76 on a
+300,000-byte prefix of `book1`.
+
+The same run maps, contexts and mixer sets applied to the object files
+at `1de0577` gave +17 on `obj1`, −236 on `obj2` and −2 on `geo`. On top
+of the parser changes of `628a36f` they cost 81 bytes, so they run on
+text only.
+
+Without the networks, the ten text files cost 455,681.7 bytes in the
+Makefile order. Seven other orders cost between 455,715.0 and
+456,738.2. A history table of 2^24 buckets cost 340.9 more there, and
+2^26 or 2^27 saved 74.2 or 72.5 against the 2^25 in use.
+
 ## Crossing 550,000 bytes
 
 These figures include a C++ decoder, one stored data stream and all 7z
