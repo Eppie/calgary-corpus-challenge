@@ -498,7 +498,48 @@ struct RNN {
     }
 };
 
+// Count the extension words of a 68000 instruction and name what each one
+// holds: 1 immediate, 3 index, 4 absolute, 5 PC-relative, 6 branch, 7 register
+// mask or frame size, 8+n displacement from address register n.
+inline int operand(int m, int words, unsigned char *k) {
+    int r = m & 7;
+    m >>= 3;
+    k[0] = k[1] = m == 5 ? 8 + r : m == 6 ? 3 : r == 4 ? 1 : r > 1 ? 5 : 4;
+    return m < 5 ? 0 : m < 7 ? 1 : r == 1 ? 2 : r == 4 ? words : r < 4;
+}
+inline int ext68(U w, unsigned char *k) {
+    int t = w >> 12, m = w & 63, z = w >> 6 & 3, n;
+    int words = z == 2 || (z == 3 && (0x2a00 >> t & 1) && (w & 256)) ? 2 : 1;
+    if (t == 0) {
+        if (w & 256)
+            return m >> 3 == 1 ? (*k = 1) : operand(m, 1, k);
+        k[0] = k[1] = 1;
+        n = (w >> 9 & 7) == 4 ? 1 : words;
+        return m == 60 ? n : n + operand(m, words, k + n);
+    }
+    if (t < 4) {
+        words = 1 + (t == 2);
+        n = operand(m, words, k);
+        return n + operand((w >> 3 & 56) | (w >> 9 & 7), words, k + n);
+    }
+    if (t == 6)
+        return w & 255 ? 0 : (*k = 6, 1);
+    if (t == 7 || t == 10 || t == 15 || (t == 14 && z < 3) || (w & 0xfff8) == 0x4e70)
+        return 0;
+    if ((t == 5 && z == 3 && m >> 3 == 1))
+        return *k = 6, 1;
+    if ((w & 0xfff8) == 0x4e50)
+        return *k = 7, 1;
+    if ((w & 0xfb80) == 0x4880 && m > 7)
+        return *k = 7, 1 + operand(m, 1, k + 1);
+    return operand(m, words, k);
+}
 struct Model {
+    // Operand kinds of the current instruction and the last two operands of
+    // each kind.
+    unsigned char kinds[8] = {};
+    U nk = 0, lastv[16] = {}, lastv2[16] = {}, prior4 = 0, prior5 = 0, prior6 = 0;
+    bool geoFile = false;
     static constexpr U networks = 4;
     RNN net[networks] = {1962, 3188, 8705, 5748};
     U target = 0;
@@ -845,7 +886,7 @@ struct Model {
         // These are predictor hints only. Every byte is coded losslessly.
         if (binary && ((pos + 1) & 1)) {
             U w = back(1) * 256 + byte;
-            if (w == 0x4e56) {
+            if (w == 0x4e56 || w == 0x4e57) {
                 prior = prior2 = prior3 = 0;
                 cursor = 0;
             }
@@ -853,16 +894,19 @@ struct Model {
             if (skip) {
                 arg = w;
                 args = args * 65536 + w;
+                U k = kinds[nk - skip];
+                lastv2[k] = lastv[k];
+                lastv[k] = w;
                 --skip;
             } else {
-                if (w == 0x4e56 || w == 0x4eba || w == 0x4ead || w == 0x4efa || w == 0x48e7 ||
-                    w == 0x4cdf || (w & 0xf0ff) == 0x6000 || (w & 0x38) == 0x28 ||
-                    (w & 63) == 0x3a || (w & 63) == 0x3c)
-                    skip = 1;
-                if ((w & 0xc000) == 0 && (w & 0x1c0) == 0x140)
-                    skip = 1;
-                if ((w & 0xc000) == 0 && (w & 63) == 0x3c && (w >> 12) == 2)
-                    skip++;
+                // Tokens made by the obj2 transform carry no operand.
+                nk = skip = (w & 0xfe00) == 0xda00 || (w & 0xff00) == 0xed00 ||
+                                    (w == 0x487a && pos >= 2308009) || w == 0x4e57
+                                ? 0
+                                : ext68(w, kinds);
+                prior6 = prior5;
+                prior5 = prior4;
+                prior4 = prior3;
                 prior3 = prior2;
                 prior2 = prior;
                 prior = w;
@@ -1056,7 +1100,7 @@ struct Model {
                     history2};
         if (word)
             positions[word & 65535] = pos;
-        U alternate[N];
+        U alternate[N], nkd = 0;
         if (binary) {
             // Build a second view of the previous bytes at fixed strides.
             std::memcpy(alternate, ctx, sizeof ctx);
@@ -1117,8 +1161,31 @@ struct Model {
                        ((op >> 8) * 256 + (op2 >> 8)) * 256 + (op3 >> 8),
                        op & 0xff00,
                        op & 255};
+            // Key every instruction context by the kind of word that is due.
+            // Add the last operands of that kind and longer opcode histories.
+            nkd = skip ? kinds[nk - skip] : 0;
+            lastv[0] = prior;
+            lastv2[0] = prior2;
             for (int i = 0; i < 42; i++)
-                ctx[14 + i] = tmp[i] * 257 + key;
+                ctx[14 + i] = tmp[i] * 257 + key + nkd * 0x3d4d51cb;
+            U lv = lastv[nkd], lv2 = lastv2[nkd], opm = 0xf1c0;
+            U more[][2] = {{2, lv},
+                           {6, (2 * lv - lv2) & 65535},
+                           {4, lv * 65536 + lv2},
+                           {26, hash(hash(hash(hash(prior * 65536 + prior2) + prior3) + prior4) + prior5) + prior6},
+                           {35, hash((prior & opm) * 65536 + (prior2 & opm)) + (prior3 & opm) * 65536 + (prior4 & opm)},
+                           {17, lastv[13]}};
+            int slot = 56;
+            for (auto &c : more) {
+                ctx[slot] = (hash(c[1] + nkd * 0x2545f491 + c[0] * 0x9e3779b1) + key) * 257 + 77;
+                slot += slot == 60 ? 3 : 1;
+            }
+        }
+        if (geoFile || (pos >= 2296805 && pos < 2299541)) {
+            // The bitmap font has 144-byte rows and geo has 200-byte headers.
+            U up = back(geoFile ? 200 : 144), up2 = back(geoFile ? 400 : 288);
+            ctx[73] = up * 257 + 65 + 0x51ed27;
+            ctx[74] = (up * 256 + up2) * 257 + 69 + 0x51ed27;
         }
         // One LSTM uses the stride features. The other three share
         // the instruction features with the bit mixer.
@@ -1354,7 +1421,7 @@ struct Model {
                     id[4] = 768 + (op & 4095);
                     id[11] = 30100 + ((prior * 17 + ((pos + 1) & 1)) & 4095);
                     id[13] = 37000 + (group & 4095);
-                    id[14] = 41200 + ((pos + 1) & 1) * 64 + s * 8 + skip;
+                    id[14] = 41200 + ((pos + 1) & 1) * 200 + nkd * 8 + s;
                     id[15] = 41600 + (prefix * 16 + (op >> 12));
                 }
                 if (!pic)
@@ -1380,7 +1447,7 @@ struct Model {
                 float *b2 = mix3[prefix * 16 + (a >> 4)];
                 float *b3 = mix4[((a << 4) ^ b) & 4095];
                 float *b4 = mix5[((classes & 4095) * 8 + s)],
-                      *b5 = mix6[((word * 31 + prefix) & 65535)];
+                      *b5 = mix6[((binary ? hash(nkd) * 256 + prefix : word * 31 + prefix) & 65535)];
                 float boost = (pic ? x[D - 8] * .25f : x[D - 16] * .5f);
                 if (!pic)
                     x[D - 16] = boost * 3.0f;
@@ -1404,7 +1471,7 @@ struct Model {
                 static float residual[maps][65536][33];
                 float nz = boost;
                 U key[] = {prefix * 128 + 4 * std::clamp(int(16 + .5f * (sum - nz)), 0, 31) +
-                               std::min(3u, wlen),
+                               (binary ? (nkd > 0) + (nkd > 7) : std::min(3u, wlen)),
                            (prefix * 256 + (a << 4) + b) & 65535,
                            prefix * 32 + std::clamp(int(16 + 2 * nz), 0, 31),
                            prefix * 256 + bestByte};
@@ -1733,6 +1800,61 @@ static Breaks breaks;
 
 // The encoder starts with the source bytes, the decoder with a zeroed buffer.
 // Both follow the same schedule and the encoder checks the inverse transform.
+// VAX longword-relative operands follow the mode byte 0xef in the obj1 text
+// segment. Replace each displacement by its target address so that repeated
+// references look alike. Values outside the image keep a distinct code.
+inline void vax(unsigned char *p, bool forward) {
+    for (U i = 1024; i < 17404; ++i)
+        if (p[i] == 0xef) {
+            U v = 0, at = i + 5, S = 65536;
+            for (int j = 4; j; --j)
+                v = v * 256 + p[i + j];
+            if (forward)
+                v = v + at < S ? v + at : v < S ? v - S : v;
+            else
+                v = v < S ? v - at : v >= 0u - at ? v + S : v;
+            for (int j = 1; j < 5; ++j, v >>= 8)
+                p[i + j] = v;
+            i += 4;
+        }
+}
+// A Pascal LINK usually reserves exactly down to the lowest A6 offset its
+// body uses. Mark those in the original obj2 layout, or restore them.
+static unsigned char ltag[246814];
+inline void links(unsigned char *p, bool mark) {
+    U cur = 0;
+    int low = 0;
+    bool data = true;
+    auto close = [&] {
+        U v = low & 65535;
+        if (mark)
+            ltag[cur] = cur && p[cur + 2] * 256u + p[cur + 3] == v;
+        else if (ltag[cur]) {
+            p[cur + 2] = v >> 8;
+            p[cur + 3] = v;
+        }
+    };
+    for (U o = 39452; o + 1 < 245484;) {
+        U w = p[o] * 256 + p[o + 1];
+        if (data && w != 0x4e56) {
+            o += 2;
+            continue;
+        }
+        unsigned char k[8];
+        int n = ext68(w, k);
+        if (w == 0x4e56) {
+            close();
+            cur = o;
+            low = 0;
+        }
+        for (int i = 0; i < n; i++)
+            if (k[i] == 14)
+                low = std::min(low, int(std::int16_t(p[o + 2 + 2 * i] * 256 + p[o + 3 + 2 * i])));
+        data = w == 0x4e75 || w == 0x4ed0;
+        o += 2 + 2 * n;
+    }
+    close();
+}
 template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned char *data) {
     Geo geo;
     // These markers describe addresses in the original obj2 byte layout.
@@ -1752,6 +1874,7 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
         model.fields = index >= 4 && index < 10;
         model.pic = index == 13;
         model.binary = index >= 10 && !model.pic;
+        model.geoFile = index == 12;
         if (index < 4) {
             bool valid = breaks.process<encoding>(coder, data, file.size, index);
             if (!valid)
@@ -1873,7 +1996,10 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
                 }
                 if (entry != 29474)
                     return false;
+                links(data, true);
             }
+            if (index == 10)
+                vax(data, true);
         }
         for (unsigned offset = 0; offset < file.size;) {
             if (model.pic && offset % 216 == 0)
@@ -1942,6 +2068,8 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
                             previous[a] = e;
                             w += code;
                         }
+                        if (ltag[offset] && w == 0x4e56)
+                            w = 0x4e57;
                         if (w == 0x4ead && (v & 7) == 2 && v < 4096)
                             w = 0xda00 + (v >> 3);
                         if (w == 0x3f3c && v < 256)
@@ -1956,6 +2084,13 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
                     width = 4;
                 } else if ((result & 0xff00) == 0xed00) {
                     result = 0x3f3c0000u + (result & 255);
+                    width = 4;
+                } else if (result == 0x4e57) {
+                    ltag[offset] = 1;
+                    result = 0x4e560000u;
+                    if constexpr (encoding) {
+                        result += data[2] * 256 + data[3];
+                    }
                     width = 4;
                 }
                 if (result == 0x6d01 || result == 0x6e01) {
@@ -2022,7 +2157,8 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
             offset += width;
             data += width;
         }
-
+        if (index == 10)
+            vax(data - file.size, false);
         if (object) {
             if (depth)
                 return false;
@@ -2096,6 +2232,7 @@ template <bool encoding, class Coder> bool process_corpus(Coder &coder, unsigned
                     }
                 }
             }
+            links(p, false);
         }
     }
     return true;
