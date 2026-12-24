@@ -3,8 +3,8 @@
 This is an entry for the
 [Calgary corpus compression challenge](https://mattmahoney.net/dc/calgary.html).
 The archive is **537,152 bytes** including the decoder and restores all
-14 corpus files, 3,141,622 bytes in total. The challenge page lists it
-as the smallest entry, added on December 24, 2026.
+14 corpus files, 3,141,622 bytes in total. It was added to the challenge
+page on December 24, 2026.
 
 The submitted archive is built from commit `9241bbf`, which this
 document describes.
