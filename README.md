@@ -6,8 +6,8 @@ The archive is **537,152 bytes** including the decoder and restores all
 14 corpus files, 3,141,622 bytes in total. The challenge page lists it
 as the smallest entry, added on December 24, 2026.
 
-The submitted archive is built from commit `9241bbf`. This document
-describes that version.
+The submitted archive is built from commit `9241bbf`, which this
+document describes.
 
 | Part of `build/source.7z` | Bytes |
 | --- | ---: |
@@ -41,7 +41,7 @@ run one after another and the output is the same.
 
 On macOS, use `7zz x` or `bsdtar -xf`. A GCC build of the codec on
 Apple Silicon decoded all 14 files from the same data. The Apple Clang
-command below is untested for this version.
+command below is untested.
 
 ```sh
 bsdtar -xf ../source.7z
@@ -93,7 +93,8 @@ the extra flags. Make does not track changes to compiler flags.
   with a 3,500 MiB memory limit, swap disabled and networking off.
   The default image is `gcc:12.4`. Only the entry directory is mounted.
 - `make` builds a native self-extracting executable at `build/calgary`.
-  `make test` checks the earlier 600,000-byte ZPAQ target for that executable.
+  `make test` packs that executable with ZPAQ and requires fewer than
+  600,000 bytes.
   `make archives` compares native executable wrappers.
 - `make source` also creates ZIP and ZPAQ packages. `make test-wrappers`
   checks that all three packages have identical contents. These two
