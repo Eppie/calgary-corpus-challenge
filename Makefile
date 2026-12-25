@@ -9,6 +9,7 @@ sha256 := 3a1586fb28c0d9b767e561b604092ce73336cd3eedc5df0f29c9db1a63f0f124
 common := -std=c++17 -ffp-contract=off -fno-math-errno -Wall -Wextra -Ibuild
 decoder_flags := -std=c++17 -O3 -ffp-contract=off -fno-math-errno
 linux_flags := -march=westmere -fopenmp
+entry_flags := -march=haswell -fopenmp
 SEVENZIP ?= $(if $(wildcard build/7zz),$(abspath build/7zz),$(shell command -v 7zz || command -v 7z || echo 7zz))
 seven_flags := -mtm=off -mta=off -mtc=off -mhc=off -mmt=1
 
@@ -87,6 +88,38 @@ test-linux: check-size
 	      g++ $(decoder_flags) $(linux_flags) d.cpp -o restore; \
 	      time OMP_STACKSIZE=2M timeout 6h ./restore d; \
 	      if test -r /sys/fs/cgroup/memory.peak; then echo "Peak container bytes $$(cat /sys/fs/cgroup/memory.peak)"; fi'; \
+	  $(compare_outputs)
+
+# The entry: the compact decoder under its own ZPAQ model, then the data
+# stored. packing/decoder.cpp.in is the hand-shortened form of codec.hpp and
+# source_decoder.cpp, so a change to either needs the same change there.
+# Writing a custom model needs libzpaq; the stock zpaq program extracts it.
+zpaq_dir := build/zpaq715
+zpaq_hash := e85ec2529eb0ba22ceaeabd461e55357ef099b80f61c14f377b429ea3d49d418
+$(zpaq_dir)/libzpaq.cpp:
+	@set -e; mkdir -p $(zpaq_dir); cd $(zpaq_dir); \
+	  curl -fsSL https://mattmahoney.net/dc/zpaq715.zip -o source.zip; \
+	  echo "$(zpaq_hash)  source.zip" | shasum -a 256 -c -; \
+	  unzip -oq source.zip libzpaq.cpp libzpaq.h; rm source.zip
+
+build/zpack: packing/zpack.cpp $(zpaq_dir)/libzpaq.cpp
+	$(CXX) -std=c++17 -O2 -Dunix -DNOJIT -I$(zpaq_dir) $^ -o $@
+
+build/calgary.zpaq: build/source.zip build/zpack packing/decoder.cpp.in packing/decoder.cfg
+	@set -e; dir=$$(mktemp -d build/zpaq.XXXXXX); trap 'rm -rf "$$dir"' EXIT; \
+	  unzip -p build/source.zip d > "$$dir/d"; \
+	  sed "s/PAYLOAD_SIZE/$$(wc -c < "$$dir/d" | tr -d ' ')/" packing/decoder.cpp.in > "$$dir/d.cpp"; \
+	  build/zpack "$$dir/d.cpp" packing/decoder.cfg "$$dir/d" > "$$dir/calgary.zpaq"; \
+	  mv "$$dir/calgary.zpaq" $@
+	@wc -c $@
+
+# Restore from the entry exactly as a recipient would, on x86-64 Linux.
+.PHONY: test-zpaq
+test-zpaq: build/calgary.zpaq
+	@set -e; dir=$$(mktemp -d build/restore.XXXXXX); trap 'rm -rf "$$dir"' EXIT; \
+	  zpaq x build/calgary.zpaq -to "$$dir/" -t1; \
+	  (cd "$$dir" && g++ $(decoder_flags) $(entry_flags) d.cpp -o restore && \
+	    /usr/bin/time -v timeout 6h ./restore d); \
 	  $(compare_outputs)
 
 # Optional packaging comparisons. ZPAQ appends versions by default, so

@@ -43,7 +43,7 @@ struct Counts {
         U bit = obs;
         U a = std::min(255, n(bit) + 1), b = n(bit ^ 1);
         if (b > 5)
-            b = 4 + (b >> 2);
+            b = std::min(7 + U(b * .41f), b);
         if (b > a) {
             U t = a;
             a = b;
@@ -97,7 +97,7 @@ struct Ppm {
     U active[depth + 1], available = 0;
     float prob[512];
     int limit = 0;
-    void predict(float rate = 1.4f) {
+    void predict(float rate = 2.74f) {
         std::memset(prob + 256, 0, 256 * sizeof(float));
         float mass = 1;
         for (int i = limit; i >= 0; i--) {
@@ -112,11 +112,11 @@ struct Ppm {
                 continue;
             float esc = rate * (ones + .5f * (unique - ones));
             if (unique == 1)
-                esc *= .75f;
+                esc *= .434f;
             float scale = mass / (total - .25f * unique + esc);
             for (U j = nodes[active[i]].child; j; j = nodes[j].next) {
                 auto &n = nodes[j];
-                prob[256 + n.value] += scale * (n.count - .25f);
+                prob[256 + n.value] += scale * (n.count - .82f);
             }
             mass = std::max(1e-20f, scale * esc);
         }
@@ -295,7 +295,9 @@ struct RNN {
     } f[T + 1];
     // The object files train on the last 16 bytes after every 8 with
     // slower matrix steps. Text trains on the last 48 bytes after every 16.
-    int window = T, stride = 16;
+    // The window and its stride start small and grow over the first
+    // 30000 bytes of text.
+    int window = 12, stride = 4, seen = 0;
     float slow = .7f;
     // Store the high half of a binary32 value with rounding. Access the
     // bit pattern through memcpy so the same code works on GCC and Clang.
@@ -418,7 +420,9 @@ struct RNN {
         for (int j = 0; j < H; j++) {
             float *g = b.x + j;
             g[0] = tanh1(g[0]);
-            g[H] = sig(g[H]);
+            // Spread the initial forget bias so cells start with a range of
+            // time constants.
+            g[H] = sig(g[H] + (3.f * j / 511 - .5f));
             g[2 * H] = sig(g[2 * H]);
             b.c[j] = g[H] * a.c[j] + (1 - g[H]) * g[0];
             b.h[j] = tanh1(b.c[j]) * g[2 * H];
@@ -473,6 +477,10 @@ struct RNN {
         std::memmove((void *)f, (void *)(f + stride), sizeof(Frame) * (t + 1));
         for (int n = 1; n <= t; n++)
             std::memset(f[n].err, 0, sizeof f[n].err);
+        if (window != 16) {
+            stride = std::min(16, 4 + (seen += stride) / 2500);
+            window = 3 * stride;
+        }
     }
 };
 
@@ -679,6 +687,68 @@ struct Words {
             prob[i] = prob[2 * i] + prob[2 * i + 1];
     }
 };
+// Recall earlier positions whose network states resemble the present
+// ones, and predict the bytes that followed them. The four states are
+// folded to 128 signed bytes of length 127. Positions with the same byte
+// before them share blocks of 256, and the newest 13 << 8 blocks are kept.
+struct Recall {
+    static constexpr int K = 128, blocks = 13 << 8, most = 1 << 15;
+    signed char v[blocks * 256][K];
+    unsigned char next[blocks * 256];
+    U before[blocks], now[256], fill[256], used = 0, last = 0, n = 0, when[blocks * 256];
+    int score[most];
+    float prob[512];
+    // The byte c has just been read and the networks have seen it.
+    void step(U c, const RNN *net, const float *q) {
+        next[last] = c;
+        float z[K] = {}, sum = 0, total = .1f;
+        signed char a[K];
+        for (int k = 0; k < 4; k++) {
+            auto h = net[k].f[net[k].t].h;
+            for (int i = 0; i < RNN::H; i++)
+                z[i % K] += h[i];
+        }
+        for (float x : z)
+            sum += x * x;
+        sum = 127 / std::sqrt(sum + 1e-20f);
+        for (int i = 0; i < K; i++)
+            a[i] = std::round(z[i] * sum);
+        for (int i = 0; i < 256; i++)
+            prob[256 + i] = .1f * q[i];
+        // Score the newest positions by similarity less a charge for age.
+        // A weight halves for each 232 below the best score.
+        int top = -1 << 30, m = 0;
+        for (U s = now[c]; s && used - s < blocks && m < most - 255; s = before[s % blocks])
+            for (U j = s % blocks * 256, e = j + (s == now[c] ? fill[c] : 256); j < e; j++) {
+                int d = 0;
+                for (int i = 0; i < K; i++)
+                    d += a[i] * v[j][i];
+                top = std::max(top, score[m++] = (d - 80 * (32 - __builtin_clz(n - when[j]))) * 256 + next[j]);
+            }
+        while (m--) {
+            U x = (top - score[m]) / 59392;
+            if (x < 31) {
+                float y = 1.f / (1u << x);
+                prob[256 + (score[m] & 255)] += y;
+                total += y;
+            }
+        }
+        for (int i = 0; i < 256; i++)
+            prob[256 + i] /= total;
+        for (int i = 255; i; i--)
+            prob[i] = prob[2 * i] + prob[2 * i + 1];
+        // Store this position in the block of its byte, or in a new block
+        // that replaces the oldest one.
+        if (!now[c] || used - now[c] >= blocks || fill[c] == 256) {
+            before[++used % blocks] = now[c];
+            now[c] = used;
+            fill[c] = 0;
+        }
+        last = now[c] % blocks * 256 + fill[c]++;
+        std::memcpy(v[last], a, K);
+        when[last] = n++;
+    }
+};
 struct Model {
     // Operand kinds of the current instruction and the last two operands of
     // each kind.
@@ -686,6 +756,10 @@ struct Model {
     U nk = 0, lastv[16] = {}, lastv2[16] = {}, prior4 = 0, prior5 = 0, prior6 = 0;
     // Open forward branches of the obj2 stream, and a pending literal.
     U open[64] = {}, opened = 0, second = 0, literal = 0;
+    // VAX instruction walk for the first object file: bytes left in an
+    // operand extension or branch displacement, operands left, operand
+    // index, opcode history and a hash of the instruction so far.
+    U vext = 0, vleft = 0, vbr = 0, vk = 0, vop = 256, vh1 = 0, vh2 = 0, vih = 0, vspec = 0;
     // Instructions since each branch opened, procedure number, frame size,
     // hash of the basic block, last call, rolling opcode hash, last MOVEM
     // mask reversed, zero bytes, the last operands of each opcode and the
@@ -699,6 +773,7 @@ struct Model {
     U target = 0;
     // Coded probability of a one for each bit of the previous byte.
     Words words;
+    Recall recall;
     Ppm ppm;
     static constexpr U slots = 1u << 22;
     static constexpr U mask = slots - 1;
@@ -1047,6 +1122,38 @@ struct Model {
         // Track 16-bit instruction patterns and probable operand words.
         // These are predictor hints only. Every byte is coded losslessly.
         zeros = zeros * 2 + !byte;
+        if (pos >= 2254049 && pos < 2270433) {
+            // Per opcode: operand count, plus eight per branch displacement byte.
+            static const char *counts = "000000004464332288888811888888884646565633445566@@22333444332C21"
+                                        "232323232222222C2221532020002222232323232222222C2221532033441221"
+                                        "23232323232323232222111122223C2123232323232323232222111111111111"
+                                        "23232323232323232222111122221121::::::::994444444C::992263220000";
+            vih = hash(vih + byte + 1);
+            if (vext)
+                --vext;
+            else if (vleft) {
+                vspec = byte;
+                U m = byte >> 4;
+                vext = byte == 143             ? (vop >= 128 && vop < 160 ? 1 : 4)
+                       : byte == 159 || m > 13 ? 4
+                       : m > 9                 ? (m > 11) + 1
+                                               : 0;
+                if (m != 4)
+                    --vleft, ++vk;
+            } else {
+                vop = vih = byte;
+                vleft = (counts[byte] - 48) % 8;
+                vbr = (counts[byte] - 48) / 8;
+                vk = 0;
+            }
+            if (!vext && !vleft) {
+                vspec = 0;
+                vext = vbr;
+                vbr = 0;
+                if (!vext)
+                    vh2 = vh1, vh1 = vop, vop = 256, vih = 0;
+            }
+        }
         if (literal) {
             nk = skip = (byte == 63 || byte == 64 || byte == 192 ? 10 : (byte + 2) & ~1u) / 2;
             literal = 0;
@@ -1299,6 +1406,21 @@ struct Model {
         if (word)
             positions[word & 65535] = pos;
         U alternate[N], nkd = 0;
+        bool vax = pos >= 2254049 && pos < 2270433;
+        if (vax) {
+            U role = vext ? vext + (vspec ? 16 : 24) : vleft ? 32 + vk : 0;
+            U keys[] = {vop,
+                        vop * 256 + vh1,
+                        0,
+                        hash(vih * 65536 + vh1 * 256 + vh2),
+                        vspec * 256 + a,
+                        (vop * 256 + vspec) * 256 + vh1};
+            for (int i = 0; i < 6; i++)
+                ctx[88 + i] = hash(keys[i] + role * 0x2545f491 + i * 0x9e3779b1) * 257 + 80;
+            for (int i = 14; i < 56; i++)
+                ctx[i] += role * 0x3d4d51cb;
+            nkd = role / 4;
+        }
         if (binary) {
             // Build a second view of the previous bytes at fixed strides.
             std::memcpy(alternate, ctx, sizeof ctx);
@@ -1459,11 +1581,13 @@ struct Model {
             for (int j = 0; j < 24; ++j)
                 ctx[j + 32] = tables[j];
         const bool text = !binary && !pic;
-        if (text)
+        if (text) {
+            recall.step(pos ? back(1) : 0, net, ppm.prob + 256);
             words.step(pos ? back(1) : 0, net, ppm.prob + 256);
+        }
         bool on[N];
         for (int j = 0; j < N; j++)
-            on[j] = j < 88 || (text && j >= 96) || (binary && j < 102 && (pos >= 2300363 || (pos >= 2274529 && j < 91)));
+            on[j] = j < 88 || (text && j >= 96) || (binary && j < 102 && (pos >= 2300363 || (pos >= 2274529 && j < 91))) || (vax && j < 94);
         if (fields) {
             // Program and news structure: indentation, the bytes above and
             // the first word and keyword of the line.
@@ -1559,10 +1683,10 @@ struct Model {
                     states[j] = &v;
                     if (!v.age)
                         v.p = (r + .25f) / (l + r + .5f);
-                    x[4 * j] = logs[r] - logs[l];
+                    x[4 * j] = (logs[r] - logs[l]) * (binary ? .833f : 1.f);
                     x[4 * j + 1] = (!l - !r) * 3.f;
-                    x[4 * j + 2] = odds[int(v.p * 4096 + .5f)];
-                    x[4 * j + 3] = (v.p - .5f) * 4;
+                    x[4 * j + 2] = odds[int(v.p * 4096 + .5f)] * (pic ? 1.f : fields ? .714f : .364f);
+                    x[4 * j + 3] = (v.p - .5f) * (pos < 767389 ? 2.78f : 4.f);
                 }
                 // A run map votes while its byte agrees with the bits so far.
                 // The count and bit position select a learned confidence.
@@ -1582,8 +1706,8 @@ struct Model {
                         if (!v.age)
                             v.p = 1 - .5f / (run[k]->count + 1);
                         float sign = (rb >> s) & 1 ? 1.f : -1.f;
-                        x[D - 17 - 2 * k] = sign * odds[int(v.p * 4096 + .5f)];
-                        x[D - 18 - 2 * k] = sign * (v.p - .5f) * 4;
+                        x[D - 17 - 2 * k] = sign * odds[int(v.p * 4096 + .5f)] * (fields ? .833f : 1.f);
+                        x[D - 18 - 2 * k] = sign * (v.p - .5f) * (pos < 767389 ? 4.f : 6.91f);
                     }
                 // Direct predictions from pixel neighborhoods.
                 State *direct[8] = {};
@@ -1634,8 +1758,8 @@ struct Model {
                 if (length) {
                     float sign = ((remap(buffer[match & mask]) >> s) & 1) ? 1.f : -1.f;
                     x[D - 4] = sign * logs[std::min(255u, length)];
-                    x[D - 3] = sign * 3;
-                    x[D - 2] = length >= 8 ? sign * 4 : 0;
+                    x[D - 3] = sign * (pic ? 3.f : 1.74f);
+                    x[D - 2] = length >= U((fields ? 21.f : 8.f)) ? sign * (pic ? 4.f : fields ? 9.68f : 5.76f) : 0;
                 }
                 x[D - 1] = 1;
                 x[D - 9] = float(order) * .25f;
@@ -1646,8 +1770,19 @@ struct Model {
                 x[D - 14] = pic;
                 if (text) {
                     float wn = words.prob[prefix * 2 + 1] / (words.prob[prefix] + 1e-30f);
-                    x[N * 4] = odds[int(4096 * wn + .5f)] * 2;
-                    x[N * 4 + 1] = (wn - .5f) * 4;
+                    x[N * 4] = odds[int(4096 * wn + .5f)] * (fields ? 1.39f : pos < 767389 ? 2.f : 1.67f);
+                    x[N * 4 + 1] = (wn - .5f) * 11.f;
+                    // The cube speaks only where the networks and the word
+                    // model disagree strongly.
+                    float w2 = odds[int(4096 * wn + .5f)] * 2, gap = (x[D - 16] - w2) * .5f;
+                    x[N * 4 + 3] = std::clamp(gap * gap * gap * .02f, -4.f, 4.f);
+                    x[N * 4 + 2] = odds[int(4096 * recall.prob[prefix * 2 + 1] / recall.prob[prefix] + .5f)] * 2;
+                    // The weakest of several predictions that agree in sign:
+                    // networks and word model, then with the PPM or the recall.
+                    auto same = [](float p, float q) { return p * q > 0 ? std::fabs(p) < std::fabs(q) ? p : q : 0; };
+                    float both = same(x[D - 16], w2);
+                    x[N * 4 + 4] = same(both, 2 * x[D - 8]);
+                    x[N * 4 + 5] = same(both, x[N * 4 + 2]);
                 }
                 U m = length ? std::min(7, 32 - __builtin_clz(length)) : 0;
                 // Choose one expert per context family, then blend their
@@ -1727,10 +1862,10 @@ struct Model {
                       *b5 = mix6[((binary ? hash(nkd) * 256 + prefix : word * 31 + prefix) & 65535)];
                 float boost = (pic ? x[D - 8] * .25f : x[D - 16] * .5f);
                 if (!pic)
-                    x[D - 16] = boost * 3.0f;
+                    x[D - 16] = boost * (binary ? 2.14f : fields ? 2.14f : 3.f);
                 float z[M], weight[M], sum = 0;
                 for (int j = 0; j < Mr; ++j) {
-                    z[j] = std::clamp(dot<D>(nullptr, mixers[id[j]], 0, x) + boost * (pic ? .4f : .2f), -12.f, 12.f);
+                    z[j] = std::clamp(dot<D>(nullptr, mixers[id[j]], 0, x) + boost * (pic ? .4f : (pos < 767389 ? .2f : .0729f)), -(pic ? 12.f : 32.9f), (pic ? 12.f : 23.5f));
                     weight[j] = blend[j] + b2[j] + b3[j] + b4[j] + b5[j];
                     if (text)
                         for (int k = 0; k < 8; k++)
@@ -1751,12 +1886,12 @@ struct Model {
                 constexpr int maps = 4;
                 static float residual[maps][65536][33];
                 float nz = boost;
-                U key[] = {prefix * 128 + 4 * std::clamp(int(16 + .5f * (sum - nz)), 0, 31) +
+                U key[] = {prefix * 128 + 4 * std::clamp(int(16 + (fields ? .5f : .182f) * (sum - nz)), 0, 31) +
                                (binary ? (nkd > 0) + (nkd > 7) : std::min(3u, wlen)),
                            (prefix * 256 + (a << 4) + b) & 65535,
-                           prefix * 32 + std::clamp(int(16 + 2 * nz), 0, 31),
+                           prefix * 32 + std::clamp(int(16 + (pos < 767389 ? 2.4f : .729f) * nz), 0, 31),
                            prefix * 256 + bestByte};
-                float u = std::clamp(sum * .75f + 16.f, 0.f, 31.999f);
+                float u = std::clamp(sum * (pos < 767389 ? 1.05f : .536f) + 5.83f, 0.f, 31.999f);
                 float frac = u - int(u), *bins[maps], score = sum;
                 for (int k = 0; k < maps; k++) {
                     float *v = bins[k] = residual[k][key[k]] + int(u);
@@ -1790,7 +1925,7 @@ struct Model {
                     now++;
                 }
                 float correction =
-                    (binary ? .0009f : .00045f) * (bit - adjusted) / (1.f / 256 + adjusted * (1 - adjusted));
+                    (binary ? .0009f : .000313f) * (bit - adjusted) / ((binary ? 1.f : fields ? .51f : .364f) / 256 + adjusted * (1 - adjusted));
                 for (auto v : bins) {
                     v[0] += correction * (1 - frac);
                     v[1] += correction * frac;
@@ -1803,26 +1938,26 @@ struct Model {
                     float joint = (bit - p) * weight[j];
                     float &err = acc[id[j]];
                     err = err * (pic            ? .99975f
-                                 : binary       ? .9995f
-                                 : pos < 767389 ? .99995f
-                                                : .9995f) +
+                                 : binary       ? .999895f
+                                 : pos < 767389 ? .999989f
+                                                : .999895f) +
                           local * local;
                     float multiplier =
                         scale / std::sqrt((pic ? 1.f : binary ? .3f : .15f) + err * (binary ? .015f : .06f));
                     dot<D>(mixers[id[j]], mixers[id[j]],
                             multiplier *
-                                (local * (binary   ? .001f
+                                (local * (binary   ? .0014f
                                           : fields ? .0006f
-                                                   : (pos < 767389 ? .0001f : .0002f)) +
-                                 joint * (binary || fields ? .09f : .045f)) *
-                                (j < 4 ? (pos < 767389 || pic || fields || binary ? .65f : 1.6f)
-                                       : 1.1f),
+                                                   : (pos < 767389 ? 5.1e-05f : .0002f)) +
+                                 joint * (binary || fields ? .09f : (pic ? .045f : .063f))) *
+                                (j < 4 ? (pos < 767389 || pic || fields || binary ? (fields ? .137f : .65f) : .583f)
+                                       : (pic ? 1.1f : binary ? 1.32f : pos < 767389 ? 1.1f : 3.73f)),
                             x);
                     float delta = z[j] * (bit - p) *
                                   (pic            ? .000025f
                                    : binary       ? .0001f
                                    : pos < 767389 ? .000015f
-                                                  : .000025f);
+                                                  : 1.79e-05f);
                     blend[j] += delta;
                     b2[j] += delta;
                     b3[j] += delta;
@@ -1840,7 +1975,7 @@ struct Model {
                 for (int k = 0; k < 16; k++)
                     if (votes[k]) {
                         State &v = *votes[k];
-                        v.age = std::min(v.age + 1, 200);
+                        v.age = std::min(v.age + 1, int((fields ? 115.f : 200.f)));
                         v.p += ((bit == ((run[k]->byte >> s) & 1)) - v.p) / (v.age + 1.5f);
                     }
                 for (int j = 0; j < N; ++j) {
@@ -1848,7 +1983,7 @@ struct Model {
                         rows[j]->tree[pic && j >= 12 ? 0 : path - 1].update(bit);
                     if (states[j]) {
                         State &v = *states[j];
-                        v.age = std::min(v.age + 1, binary || pic ? 400 : 200);
+                        v.age = std::min(v.age + 1, int(binary || pic ? 400.f : 115.f));
                         v.p += (bit - v.p) / (v.age + 4);
                     }
                 }
@@ -1904,7 +2039,8 @@ struct Breaks {
     // region for the event flags while encoding. Also used by news.
     unsigned char text[2 * 767389 + 4];
     int counts[1 << 21][2];
-    float w[192][21];
+    float w[8384][21];
+    U rows[2];
     float logs[65536];
     Breaks() {
         for (int i = 0; i < 65536; i++)
@@ -1916,12 +2052,14 @@ struct Breaks {
         int *c[21];
         float x[21];
         float z = 0;
-        auto row = w[section];
+        // More rows follow the characters around the space and the
+        // lengths of the last two lines.
+        auto row = w[section], row2 = w[rows[0]], row3 = w[rows[1]];
         for (U i = 0; i < 21; i++) {
             c[i] = counts[Model::hash(contexts[i] + i * 1234567u + 0x719a341) & ((1 << 21) - 1)];
             auto n = c[i];
             x[i] = logs[n[1]] - logs[n[0]];
-            z += x[i] * (w[0][i] + row[i]);
+            z += x[i] * (w[0][i] + row[i] + row2[i] + row3[i]);
         }
         float p = 1 / (1 + float(std::exp(-double(z))));
         int b = coder.bit(std::clamp(int(65536 * (1 - p) + .5), 1, 65535), value);
@@ -1933,6 +2071,8 @@ struct Breaks {
             }
             w[0][i] += 0.0012f * x[i] * (b - p);
             row[i] += 0.003f * x[i] * (b - p);
+            row2[i] += 0.0015f * x[i] * (b - p);
+            row3[i] += 0.0015f * x[i] * (b - p);
         }
         return b;
     }
@@ -1974,7 +2114,7 @@ struct Breaks {
             for (U i = 0; i < size; ++i)
                 data[i] = model.process(coder, 0);
         }
-        U freq[6][64][2] = {}, out = 0, stop = 0;
+        U freq[24][64][2] = {}, split[24][8][2] = {}, out = 0, stop = 0;
         U history = 0, col = 0, lines = 0, position = 0;
         for (U i = 0; i < size; ++i) {
             U a = data[i], b = data[i + 1], c = data[i + 2], d = data[i + 3];
@@ -2031,24 +2171,30 @@ struct Breaks {
                          ((lines & 255) / 5) * 128 + col};
                 if constexpr (encoding) {
                     marker = data[size + 4 + i];
+                    if (marker > 1)
+                        marker += 64;
                 }
+                rows[0] = 192 + (t * 263 + y) % 4096;
+                rows[1] = 4288 + (lines & 255) / 4 * 64 + (lines >> 8 & 255) / 4;
                 // Predict a line ending before or within the next word.
                 // Zero means a normal newline. Nonzero positions split the word.
                 if (predict(coder, k,
                             128 + file * 16 + std::min(15u, (u + v - (file ? 0 : 100)) / 12),
                             marker != 0)) {
                     U n = 0;
-                    if (!file) {
-                        n = 1;
-                        for (int k = 5; k >= 0; --k) {
-                            auto *v = freq[std::min(5u, len / 3)][n];
-                            U bit = coder.bit(65536 * (v[0] + 1) / (v[0] + v[1] + 2),
-                                              (marker - 1) >> k & 1);
-                            ++v[bit];
-                            n = 2 * n + bit;
-                        }
-                        n -= 64;
+                    // A split is likely when much of the line is left, and
+                    // its place follows the width that remains.
+                    U left = std::clamp(100 - int(u), 0, 23);
+                    for (int k = 6; !file && k >= 0 && n + k > 5; --k) {
+                        auto *v = k > 5 ? split[left][std::min(7u, len / 2)] : freq[left][n];
+                        U bit = coder.bit(
+                            std::clamp(int(65536 * (v[0] + .15f) / (v[0] + v[1] + .3f) + .5f), 1, 65535),
+                            (marker - 1) >> k & 1);
+                        ++v[bit];
+                        n = 2 * n + bit;
                     }
+                    if (n)
+                        n -= 64;
                     if (n)
                         stop = i + n;
                     else

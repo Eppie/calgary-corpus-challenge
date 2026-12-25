@@ -5,6 +5,108 @@ A package includes everything needed for extraction on the tested platform,
 including either the executable or the C++ decoder. The target applies to
 the package.
 
+## Retrieval, retuned constants and a ZPAQ package after `9241bbf`
+
+Each row is a complete encode of the 14 originals followed by a restore
+that matched every file. The package is a streaming ZPAQ archive: the
+decoder under its own model, then the data in a stored block that costs
+59 bytes.
+
+| Data | Decoder | Complete ZPAQ | Added |
+| ---: | ---: | ---: | --- |
+| 524,963 | 10,476 | 535,498 | The data of `9241bbf` with the decoder shortened by hand and packed under a custom model |
+| 521,030 | 9,995 | 531,084 | Retrieval over past network states, wider line-break model, spread of forget-gate biases, disagreement input |
+| 520,623 | | | `obj1` walked as VAX instructions |
+| 519,321 | | | Retuned constants, two consensus inputs |
+| 519,136 | 9,999 | 529,194 | Growing training window, ten per-class constant branches removed |
+| 519,064 | 9,981 | **529,104** | 21 more constant branches removed |
+
+Rows without a decoder size were restored with the decoder that
+`source_archive.py` generates and were not packed. The restore of the
+last row took 70 minutes on four cores of a Ryzen 9 7950X with two other
+restores running, built with GCC 11.4 and `-march=haswell`, and peaked
+at 3,637 MiB resident.
+
+### What each addition does
+
+- **Retrieval.** After each text byte the four LSTM states are summed
+  into 128 values and kept as signed bytes. The newest 32,000 or so
+  earlier positions that share the previous byte are searched exactly
+  for the closest states, with a penalty for age. The bytes that
+  followed them, weighted by score, form one distribution, which is one
+  more mixer input. It costs about 113 MiB and 6% of the run time. In a
+  replay of the ten text files it saved 2,342 bytes, 899 of them on
+  `book2` and 599 on `book1`.
+- **Line breaks.** The side model that places line breaks in the books
+  and papers gained two weight rows, one chosen by the character classes
+  either side of the space and one by the lengths of the last two lines.
+  Split words in `book1` are coded with a split bit before the offset.
+  The side streams fell from 5,217 to 4,933 bytes.
+- **Forget-gate biases.** Unit `j` of 512 starts with its gate offset by
+  `3j/511 - 0.5`, so the units cover a range of memory lengths from the
+  first byte. This saved 1,205 bytes on the 13 files that use the networks.
+  A wider spread was no better.
+- **Disagreement and consensus inputs.** One input is the cubed
+  difference between the log odds of the networks and of the word
+  model, which saved 51 bytes on text in a replay. Two more carry the
+  weakest log odds among predictions that agree in sign and zero
+  otherwise: networks, word model and suffix model for one, networks,
+  word model and retrieval for the other. They saved another 92.
+- **`obj1` instruction walk.** Operand specifiers are parsed from the
+  VAX opcode table so the contexts know which operand of which
+  instruction a byte belongs to. This saved 407 bytes.
+- **Constants.** A coordinate search over learning rates, count limits
+  and mixer scales, measured by replaying recorded network outputs
+  through the rest of the model, saved about 1,200 bytes. Per-class
+  branches worth less than their source cost were then removed.
+- **Growing window.** The networks start with a 12-byte training window
+  every 4 bytes and reach 48 every 16 after the first 30,000 bytes of a
+  run. This saved 106 bytes on `book1` and cost 8 on `book2`.
+
+### Packing the decoder
+
+The decoder in the archive is `packing/decoder.cpp.in`, a version of the
+generated decoder shortened by hand: 32,233 bytes against 43,647. Its
+ZPAQ model, `packing/decoder.cfg`, is written into the block header, so
+the stock `zpaq` program extracts it. A preprocessing step maps letters,
+digits and punctuation to separate byte ranges and writes every closing
+bracket as one symbol, which the postprocessor resolves from a stack. PPMd order 7
+packs the generated decoder for the 524,963-byte data to 12,063 bytes;
+the same decoder shortened and modelled this way takes 10,476.
+
+The compact decoder does not compile to the same executable as the
+generated one, so each package was verified by a full restore with the
+compact decoder itself.
+
+### Build flags
+
+`-march=haswell` runs the decoder about 20% faster than
+`-march=westmere` and produces the same output. `-march=native` on a
+Ryzen 9 7950X with GCC 11.4 was 20% slower than `-march=haswell`.
+Prefetching the history table gave no gain. Requesting huge pages from
+inside the program was about 5% slower. The four networks take 76% of
+the wall time on text, the context models and mixer 15%, retrieval 6%
+and the word network 2%.
+
+### Trials that did not help
+
+Replays on a prefix of `book1` disagreed with the full file several
+times. The results below are from full files unless noted.
+
+- Replacing the LSTMs with light gated recurrent units cost 990 bytes on
+  `book1` with all four replaced and 199 with one.
+- Restricting the recurrent matrices to diagonal blocks cost 323 bytes
+  on `book1` with two blocks, 648 with four and 866 with eight.
+- Decaying the learning rate over the file, with or without a warm-up,
+  lost on full `book1` after winning on the first 120,000 bytes.
+- Lower learning rates for the recurrent matrices cost 14 to 22 bytes.
+- Normalising the gate inputs lost at all ten settings tried.
+- A recurrent corrector on the final bit, a second match model, a
+  number predictor, aligned-line contexts, match recovery after a
+  mismatch, word-kind mixer keys for `obj2` and longer lags for `geo`
+  each changed the total by under 30 bytes or lost.
+- A second pass of the constant search on `book1` found 21 bytes.
+
 ## Verified packages from `1de0577` to `9241bbf`
 
 Each row is a complete package: one stored data stream, the C++ decoder

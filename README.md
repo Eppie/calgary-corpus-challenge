@@ -2,34 +2,30 @@
 
 This is an entry for the
 [Calgary corpus compression challenge](https://mattmahoney.net/dc/calgary.html).
-The archive is **537,152 bytes** including the decoder and restores all
-14 corpus files, 3,141,622 bytes in total. It was added to the challenge
-page on December 24, 2026.
+The archive is **529,104 bytes** including the decoder and restores all
+14 corpus files, 3,141,622 bytes in total. The 537,152-byte archive built
+from commit `9241bbf` was added to the challenge page on December 24, 2026.
 
-The submitted archive is built from commit `9241bbf`, which this
-document describes.
-
-| Part of `build/source.7z` | Bytes |
+| Part of `build/calgary.zpaq` | Bytes |
 | --- | ---: |
-| Arithmetic-coded data `d`, stored verbatim | 524,963 |
-| C++17 decoder `d.cpp`, PPMd order 7 | 12,063 |
-| 7z headers | 126 |
-| **Complete archive** | **537,152** |
+| Arithmetic-coded data `d`, in a stored block | 519,123 |
+| C++17 decoder `d.cpp`, under its own ZPAQ model | 9,981 |
+| **Complete archive** | **529,104** |
 
-Archive SHA-256 for the Linux build with p7zip 16.02 is
-`2a336b8fdfbd4b45fe02d2877f81ddcf1159f080e4c72f4581c795ca2ac36106`.
-The uncompressed decoder is 30,795 bytes. The archive contains no
-trained weights, dictionaries or other prior data: every model starts
-empty and learns from the bytes it has already decoded.
+Archive SHA-256 is
+`69ab68289e29e788d806c13e409e02b148260c48232fdff989bb846ff544add2`.
+The data is 519,064 bytes and the uncompressed decoder 32,233. The
+archive contains no trained weights, dictionaries or other prior data:
+every model starts empty and learns from the bytes it has already decoded.
 
 ## Extract the entry
 
-Run in an empty directory with `source.7z` one level above it. On x86-64
-Linux with GCC, use these commands.
+Run in an empty directory with `calgary.zpaq` one level above it. On
+x86-64 Linux with GCC and ZPAQ 7.15, use these commands.
 
 ```sh
-7z x ../source.7z
-g++ -std=c++17 -O3 -march=westmere -ffp-contract=off -fno-math-errno -fopenmp d.cpp -o restore
+zpaq x ../calgary.zpaq
+g++ -std=c++17 -O3 -march=haswell -ffp-contract=off -fno-math-errno -fopenmp d.cpp -o restore
 ./restore d
 ```
 
@@ -37,49 +33,53 @@ The decoder takes exactly one file argument, checks the input length
 and creates the 14 output files exclusively. It has few checks against
 a damaged archive. Model updates depend on consistent rounding, so keep
 `-ffp-contract=off` and avoid fast math. Without OpenMP the networks
-run one after another and the output is the same.
+run one after another and the output is the same. `-march=haswell`
+needs a processor with AVX2 and is about 20% faster than
+`-march=westmere`, which gives the same output.
 
-On macOS, use `7zz x` or `bsdtar -xf`. A GCC build of the codec on
-Apple Silicon decoded all 14 files from the same data. The Apple Clang
-command below is untested.
-
-```sh
-bsdtar -xf ../source.7z
-clang++ -std=c++17 -O3 -ffp-contract=off -fno-math-errno d.cpp -o restore
-./restore d
-```
+The decoder includes `<bits/stdc++.h>`, so it needs GCC. A GCC build of
+the codec on Apple Silicon produces the same data as the Linux build.
 
 ## Time and memory
 
 The [challenge rules](https://mattmahoney.net/dc/calgary.html) permit
-a C++ source program and its input in one 7z archive. The specified
-machine is a Core i7 M620 with 4 GB of memory and a six-hour time limit.
+a C++ source program and its input in one 7z or ZPAQ archive. The
+specified machine is a Core i7 M620 with 4 GB of memory and a six-hour
+time limit.
 
-`make test-bounded` restored all 14 files in **51 minutes** with a peak
-resident size of **3,531 MiB**, under a 3,789 MiB address space cap.
-Every file matched its original. That run used GCC 11.4 on a Ryzen 9
-7950X that was running other jobs, with `OMP_STACKSIZE=2M` and
-`OMP_PROC_BIND=spread` set; neither is required. The timer excludes
-compilation. The time on a Core i7 M620 is unmeasured.
+The decoder from the archive restored all 14 files in **70 minutes**
+with a peak resident size of **3,637 MiB**. Every file matched its
+original. That run used GCC 11.4 on four cores of a Ryzen 9 7950X with
+two other restores running. The timer excludes compilation. The time on
+a Core i7 M620 is unmeasured.
 
 ## Rebuild from the original corpus
 
-Use Make, C++17, Python 3, `unzip` and either `7zz` or `7z`. A local
-`build/7zz` takes precedence. To select a tool explicitly, pass
-`SEVENZIP=/absolute/path/to/7zz`. For a fresh Linux build with parallel
-encoding, run the following from the repository root.
+Use Make, C++17, Python 3, `unzip`, `curl` and `zpaq`. For a fresh Linux
+build with parallel encoding, run the following from the repository root.
 
 ```sh
 curl -fLO https://mattmahoney.net/dc/calgary.zip
 unzip -LL -n calgary.zip -d corpus
-make CXX=g++ ENCODE_FLAGS="-march=native -fopenmp" check-size
-make unpack-source
-make CXX=g++ test-bounded
+make CXX=g++ ENCODE_FLAGS="-march=native -fopenmp" build/calgary.zpaq
+make CXX=g++ test-zpaq
 ```
 
 Skip the first two commands if `corpus/` already contains the originals.
-For a serial build, including on macOS, use `make check-size` without
-the extra flags. Make does not track changes to compiler flags.
+For a serial build, including on macOS, omit `ENCODE_FLAGS`. Make does
+not track changes to compiler flags.
+
+- `make build/calgary.zpaq` encodes the corpus and writes the entry. The
+  first run downloads the libzpaq 7.15 source and checks its digest;
+  writing a custom model needs the library, and extracting does not.
+  `make test-zpaq` extracts the entry with `zpaq`, compiles the decoder
+  with the flags above, restores the files and reports time and peak
+  resident memory using GNU time.
+
+The remaining targets build the 7z package of the generated decoder,
+which is 6,372 bytes larger at 535,476. They need `7zz` or `7z`; a local
+`build/7zz` takes precedence, and `SEVENZIP=/absolute/path/to/7zz`
+selects a tool explicitly.
 
 - `make check-size` builds `build/source.7z` and requires fewer than
   550,000 bytes. `make unpack-source` copies the exact archive members
@@ -109,11 +109,18 @@ alphabetical order. The originals are only used for encoding and comparison.
 The C++ codec performs the prediction, online training and 32-bit
 arithmetic coding. `source_archive.py` combines `source_decoder.cpp` with
 the shared `codec.hpp`, removes encoder branches, then shortens names in
-the standalone decoder. `decoder_names.json` records those substitutions
-and a few token replacements, each accepted only after GCC produced the
-same executable. The packager checks the source digest before applying
-the table. A changed translation unit skips the tuned names and gives a
-larger package.
+the standalone decoder. `decoder_names.json` records substitutions tuned
+for the decoder at `9241bbf`; the packager checks the source digest
+before applying the table, so this version's generated decoder keeps
+untuned names.
+
+The decoder in the entry is `packing/decoder.cpp.in`, the generated
+decoder shortened further by hand, with the data length filled in at
+packing time. It does not compile to the same executable as the
+generated decoder, and a change to `codec.hpp` needs the same change
+there. `packing/zpack.cpp` writes it under the model in
+`packing/decoder.cfg`, which travels in the block header, and appends the
+data as a stored block.
 
 The order in the Makefile is part of the format.
 
@@ -134,8 +141,11 @@ Each bit is predicted by several models whose outputs are mixed.
 - **Recurrent networks.** Four 512-unit LSTMs each read 14 sparse
   inputs through a different mapping from contexts to embeddings. A
   coupled gate divides each cell update between the previous state and
-  the new candidate. On text they train on the last 48 bytes after
-  every 16, and on object files on the last 16 after every 8. At the
+  the new candidate, and the gate biases start spread across the units
+  so that they cover a range of memory lengths. On text they train on
+  the last 48 bytes after every 16, and on object files on the last 16
+  after every 8; at the start of a run the window is 12 bytes after
+  every 4 and grows over the first 30,000 bytes. At the
   start of `obj1` the networks reset while the context histories
   survive. Embeddings and their squared gradients use 16-bit storage,
   and arithmetic uses 32-bit floats.
@@ -144,6 +154,10 @@ Each bit is predicted by several models whose outputs are mixed.
   vocabulary grows as text is decoded, and its scores are recomputed
   after each separator. The byte-level prediction it implies is one
   more input to the mixer.
+- **Retrieval.** On text, each position's summed LSTM state is kept as
+  128 signed bytes. The newest 32,000 or so positions that share the
+  previous byte are searched for the states closest to the present one,
+  and the bytes that followed them form one more input to the mixer.
 - **Mixing.** For each bit, 40 logistic regressions selected by
   different contexts combine the inputs. Another layer weights their
   predictions by recent context, and four calibration tables correct
@@ -164,7 +178,8 @@ count does not change the output.
   correction. News, bibliography and program files share field,
   delimiter, numeric and bracket contexts.
 - **`obj1`** is a VAX executable. Relative call targets are coded as
-  absolute addresses.
+  absolute addresses, and an instruction walk tells the contexts which
+  operand of which instruction each byte belongs to.
 - **`obj2`** is a Macintosh 68000 application. An exact instruction
   parser supplies operand kinds to the contexts and mixer keys.
   Function offsets are recovered by counting entry instructions, and
@@ -186,6 +201,7 @@ count does not change the output.
 
 | Commit | Archive bytes |
 | --- | ---: |
+| This version | 529,104 |
 | `9241bbf` | 537,152 |
 | `81f0e05` | 538,646 |
 | `1c86e72` | 542,159 |
