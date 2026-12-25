@@ -34,8 +34,8 @@ and creates the 14 output files exclusively. It has few checks against
 a damaged archive. Model updates depend on consistent rounding, so keep
 `-ffp-contract=off` and avoid fast math. Without OpenMP the networks
 run one after another and the output is the same. `-march=haswell`
-needs a processor with AVX2 and is about 20% faster than
-`-march=westmere`, which gives the same output.
+needs a processor with AVX2. With `-march=westmere` the output is the
+same and the restore took 77 minutes in place of 70.
 
 The decoder includes `<bits/stdc++.h>`, so it needs GCC. A GCC build of
 the codec on Apple Silicon produces the same data as the Linux build.

@@ -80,8 +80,13 @@ compact decoder itself.
 
 ### Build flags
 
-`-march=haswell` runs the decoder about 20% faster than
-`-march=westmere` and produces the same output. `-march=native` on a
+`-march=haswell` and `-march=westmere` produce the same output. The
+packed decoder restored the corpus in 70 minutes with the first and 77
+with the second; on the version before the constants were retuned the
+difference was about 20%. Run side by side on four cores each, the
+decoder at `9241bbf` built with `-march=westmere` took 65 minutes and
+13,480 s of user time against 70 minutes and 15,424 s for this one
+built with `-march=haswell`. `-march=native` on a
 Ryzen 9 7950X with GCC 11.4 was 20% slower than `-march=haswell`.
 Prefetching the history table gave no gain. Requesting huge pages from
 inside the program was about 5% slower. The four networks take 76% of
